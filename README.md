@@ -312,6 +312,13 @@ word onto a stroke and it is written along it. Pointing at a stroke's button
 says what it is for. The slant that carries a modifier — an article, an
 adjective, an adverb — is the fifth.
 
+Pointing at a word, on the canvas or still waiting below it, shows its gloss,
+its parsing, and its dictionary form and verse. What you wrote under the word on
+the sheet is shown; where you wrote nothing, what the sheet's text says of the
+word is shown in its place. A diagram keeps its own copy of this, so after
+working on the sheet press the refresh button in the toolbar to bring the diagram
+up to date — a diagram made before this was added needs that once.
+
 A stroke is moved by its middle and resized by either end. A stroke put down
 against another takes hold of it and moves with it afterwards.
 

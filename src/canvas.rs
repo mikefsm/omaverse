@@ -501,6 +501,42 @@ impl Canvas {
     }
 
     fn wire_pointer(&self, buttons: &[(Preset, gtk::ToggleButton)]) {
+        // Pointing at a word says what the sheet knows of it.
+        self.area.set_has_tooltip(true);
+        let c = self.handle();
+        self.area.connect_query_tooltip(move |_, x, y, _, tip| {
+            if !matches!(*c.drag.borrow(), Drag::None) {
+                return false;
+            }
+            let (px, py) = c.at(x as f64, y as f64);
+            let rects = c.rects.borrow();
+            let Some((id, rx, ry, rw, rh)) = rects
+                .iter()
+                .rev()
+                .find(|(_, rx, ry, rw, rh)| px >= *rx && px <= rx + rw && py >= *ry && py <= ry + rh)
+            else {
+                return false;
+            };
+            let held = c.doc.borrow();
+            let Some(d) = held.as_ref() else { return false };
+            let about = d
+                .label(id)
+                .and_then(|l| l.word.as_deref())
+                .and_then(|word| d.words.iter().find(|w| w.id == word))
+                .and_then(|w| w.about());
+            let Some(about) = about else { return false };
+            tip.set_text(Some(&about));
+            // Tied to the word, so moving to the next one brings up its own.
+            let scale = c.zoom.get();
+            tip.set_tip_area(&gdk::Rectangle::new(
+                (rx * scale) as i32,
+                (ry * scale) as i32,
+                (rw * scale).ceil() as i32,
+                (rh * scale).ceil() as i32,
+            ));
+            true
+        });
+
         let gesture = gtk::GestureDrag::new();
         let c = self.handle();
         let palette: Vec<gtk::ToggleButton> = buttons.iter().map(|(_, b)| b.clone()).collect();
@@ -979,7 +1015,7 @@ impl Handle {
         for word in d.bank() {
             let chip = gtk::Label::new(Some(&word.text));
             chip.add_css_class("oma-chip");
-            chip.set_tooltip_text(word.gloss.as_deref());
+            chip.set_tooltip_text(word.about().as_deref());
 
             let source = gtk::DragSource::new();
             source.set_actions(gdk::DragAction::COPY);

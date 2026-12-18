@@ -153,6 +153,49 @@ pub struct BankWord {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gloss: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lemma: Option<String>,
+    /// The verse it stands in, as `18:1`, where the sheet knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verse: Option<String>,
+}
+
+impl BankWord {
+    /// A word as the sheet has it. What was written under the word on the
+    /// sheet is what is carried; where nothing was, what the sheet's text
+    /// says of the word stands in, since by the time a word is being placed
+    /// in a diagram it is being looked up, not worked out.
+    pub fn of(word: &crate::interlinear::Word) -> BankWord {
+        let said = |own: &Option<String>, name: &str| {
+            own.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(word.key(name))
+                .map(str::to_string)
+        };
+        BankWord {
+            id: word.id.clone(),
+            text: word.text.clone(),
+            gloss: said(&word.gloss, "gloss"),
+            parse: said(&word.parse, "parse"),
+            lemma: said(&word.lemma, "lemma"),
+            verse: word.verse.clone(),
+        }
+    }
+
+    /// What is known of the word, a line to each thing, for showing when it
+    /// is pointed at. Nothing if nothing is known.
+    pub fn about(&self) -> Option<String> {
+        let mut lines: Vec<String> =
+            [&self.gloss, &self.parse].into_iter().flatten().cloned().collect();
+        let last: Vec<&str> = [self.lemma.as_deref(), self.verse.as_deref()].into_iter().flatten().collect();
+        if !last.is_empty() {
+            lines.push(last.join(" · "));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
 }
 
 /// Something written on the canvas: a word from the bank, or a free label for
@@ -226,11 +269,7 @@ impl Diagram {
         d.words = sheet
             .words
             .iter()
-            .map(|w| BankWord {
-                id: w.id.clone(),
-                text: w.text.clone(),
-                gloss: w.gloss.clone(),
-            })
+            .map(BankWord::of)
             .collect();
         d
     }
@@ -242,19 +281,16 @@ impl Diagram {
         // Follow the sheet's order, keeping each word's own text up to date.
         let mut fresh: Vec<BankWord> = Vec::new();
         for w in &sheet.words {
+            let now = BankWord::of(w);
             match self.words.iter().find(|b| b.id == w.id) {
                 Some(old) => {
-                    if old.text != w.text || old.gloss != w.gloss {
+                    if *old != now {
                         report.updated += 1;
                     }
                 }
                 None => report.added += 1,
             }
-            fresh.push(BankWord {
-                id: w.id.clone(),
-                text: w.text.clone(),
-                gloss: w.gloss.clone(),
-            });
+            fresh.push(now);
         }
 
         // A word taken out of the sheet is only dropped here if it was never
@@ -1091,7 +1127,7 @@ mod tests {
     #[test]
     fn a_word_dropped_on_a_stroke_sits_on_it_and_travels_with_it() {
         let (mut d, base, _divider, _slant) = clause();
-        d.words.push(BankWord { id: "w1".into(), text: "alpha".into(), gloss: None });
+        d.words.push(BankWord { id: "w1".into(), text: "alpha".into(), gloss: None, parse: None, lemma: None, verse: None });
         let label = d.place("w1", 150.0, 203.0).unwrap();
         assert!(d.settle_label(&label, 10.0));
 
@@ -1312,6 +1348,23 @@ mod tests {
         assert_eq!(along_one_axis(from, (40.0, 44.0)), (40.0, 50.0), "back the other way too");
         assert_eq!(along_one_axis(from, (104.0, 120.0)), (100.0, 120.0), "down, and plumb");
         assert_eq!(along_one_axis(from, from), from, "not moved at all");
+    }
+
+    #[test]
+    fn a_word_carries_what_the_sheet_says_of_it() {
+        let mut word = crate::interlinear::Word::new("w1", "ἀρχῇ");
+        word.key_gloss = Some("beginning".into());
+        word.key_parse = Some("noun dat sg fem".into());
+        word.key_lemma = Some("ἀρχή".into());
+        word.verse = Some("1:1".into());
+        // What was written under the word is preferred to what was looked up.
+        word.gloss = Some("rule".into());
+        word.parse = Some("  ".into());
+        let carried = BankWord::of(&word);
+        assert_eq!(carried.about().as_deref(), Some("rule\nnoun dat sg fem\nἀρχή · 1:1"));
+
+        let bare = BankWord::of(&crate::interlinear::Word::new("w2", "καὶ"));
+        assert_eq!(bare.about(), None);
     }
 
 }
