@@ -40,7 +40,12 @@ impl Reference {
             return None;
         }
         let (book, rest) = split_book(text);
-        let rest = rest.trim();
+        // A passage is often cited with the text it was read in -- `Genesis
+        // 18:1-33 LXX` -- which says nothing about which verses these are.
+        let rest = rest
+            .trim()
+            .trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
+            .trim();
         if rest.is_empty() {
             return None;
         }
@@ -108,6 +113,33 @@ impl fmt::Display for Reference {
             None => write!(f, "{}", self.range()),
         }
     }
+}
+
+/// The passage a section's title names, when the title ends with one, along
+/// with the title that is left once it is taken off.
+///
+/// This is how an outline is written in practice -- `The Genesis of the Flood
+/// — 6:9-22` -- so the verses are read from where they already are rather than
+/// asked for a second time. Only the end of the title is looked at, and a bare
+/// number counts only after a dash: `Day 2` is a name, not a verse.
+pub fn in_title(title: &str) -> Option<(Reference, String)> {
+    let title = title.trim();
+    let dash = |c: char| matches!(c, '—' | '–' | '-');
+    let cut = title.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let last = &title[cut..];
+    let head = title[..cut].trim_end();
+    // The reference may be hard against its dash: `(70)— 10:1-32`, `-19:1-29`.
+    let verses = last.trim_start_matches(dash);
+    let dashed = verses.len() < last.len() || head.ends_with(dash);
+    if verses.is_empty() || !verses.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    if !verses.contains(':') && !dashed {
+        return None;
+    }
+    let reference = Reference::parse(verses)?;
+    let name = head.trim_end_matches(dash).trim_end();
+    Some((reference, name.to_string()))
 }
 
 /// Split a leading book name off the front. A book name may begin with a digit
@@ -309,4 +341,50 @@ mod tests {
             assert_eq!(r(&once).to_string(), once, "not stable for {text:?}");
         }
     }
+    #[test]
+    fn a_title_that_ends_in_verses_names_its_passage() {
+        let found = |t: &str| in_title(t).map(|(r, name)| (r.range(), name));
+        assert_eq!(
+            found("The Genesis of Everything — 1:1-2:3"),
+            Some(("1:1-2:3".into(), "The Genesis of Everything".into()))
+        );
+        assert_eq!(
+            found("The De-creation of the Flood 7:1-7:24"),
+            Some(("7:1-24".into(), "The De-creation of the Flood".into())),
+            "no dash at all"
+        );
+        assert_eq!(
+            found("God Remembers His Covenant - 8:1-8:13"),
+            Some(("8:1-13".into(), "God Remembers His Covenant".into())),
+            "a hyphen for a dash"
+        );
+        assert_eq!(
+            found("The Destruction of Sodom and Gomorrah -19:1-19:29"),
+            Some(("19:1-29".into(), "The Destruction of Sodom and Gomorrah".into())),
+            "the dash hard against the verses"
+        );
+        assert_eq!(
+            found("Those who crept in — 4"),
+            Some(("1:4".into(), "Those who crept in".into())),
+            "a bare verse after a dash, as in a one-chapter letter"
+        );
+    }
+
+    #[test]
+    fn a_title_without_verses_names_nothing() {
+        assert!(in_title("Day One").is_none());
+        assert!(in_title("Day 2").is_none(), "a number in a name is not a verse");
+        assert!(in_title("The Genesis of the Nations (70)").is_none());
+        assert!(in_title("The Sixth Threat — 21:22-21-34").is_none(), "not a range");
+        assert!(in_title("").is_none());
+    }
+
+    #[test]
+    fn the_text_a_passage_was_read_in_does_not_change_its_verses() {
+        let tagged = Reference::parse("Genesis 18:1-33 LXX").unwrap();
+        assert_eq!(tagged, Reference::parse("Genesis 18:1-33").unwrap());
+        assert_eq!(Reference::parse("Jude 4 NA").unwrap().range(), "1:4");
+        assert!(Reference::parse("Genesis LXX").is_none(), "still needs verses");
+    }
+
 }

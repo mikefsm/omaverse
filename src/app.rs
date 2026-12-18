@@ -18,6 +18,7 @@ use crate::wordgrid::WordGrid;
 use crate::model::{parse_path_key, path_key, Document, NodePath, Note, NoteKind};
 use crate::nodeobj::NodeObject;
 use crate::parse;
+use crate::passage::{self, Passage, Piece};
 use crate::state::{self, DocState};
 use crate::theme;
 
@@ -48,6 +49,8 @@ const CSS: &str = "
 .oma-annot-empty { opacity: 0.25; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }
+.oma-passage { font-weight: 600; }
+.oma-passage-add { min-height: 22px; min-width: 22px; padding: 0; opacity: 0.6; }
 .oma-error { color: #e01b24; }
 .oma-badge { font-size: 8pt; opacity: 0.55; letter-spacing: 0.03em;
              border: 1px solid alpha(currentColor, 0.3); border-radius: 4px; padding: 0 4px; }
@@ -293,6 +296,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         .child(&libbox)
         .build();
     let new_menu = gio::Menu::new();
+    new_menu.append(Some("New book"), Some("win.new-book"));
     new_menu.append(Some("New outline"), Some("win.new-outline"));
     new_menu.append(Some("New interlinear"), Some("win.new-interlinear"));
     new_menu.append(Some("Diagram this interlinear"), Some("win.make-diagram"));
@@ -356,6 +360,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     header.pack_end(&related_btn);
 
     let doc_menu = gio::Menu::new();
+    doc_menu.append(Some("Work on this passage…"), Some("win.work-on-passage"));
     doc_menu.append(Some("Library folder…"), Some("win.choose-library"));
     doc_menu.append(Some("Export as PDF…"), Some("win.export-pdf"));
     doc_menu.append(Some("Rename…"), Some("win.rename-open"));
@@ -733,7 +738,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             }
             match key {
                 gdk::Key::i | gdk::Key::I => {
-                    a.new_interlinear();
+                    a.new_interlinear(None);
                     glib::Propagation::Stop
                 }
                 gdk::Key::p | gdk::Key::P => {
@@ -804,7 +809,30 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     });
     add_action(&window, "new-interlinear", {
         let a = app.clone();
-        move || a.new_interlinear()
+        move || a.new_interlinear(None)
+    });
+    add_action(&window, "new-book", {
+        let a = app.clone();
+        move || a.new_book()
+    });
+    add_action(&window, "work-on-passage", {
+        let a = app.clone();
+        move || a.work_on_passage()
+    });
+    // What the + beside a passage in the Library offers. Each carries the
+    // passage's folder, since the menu belongs to a row and not to whatever
+    // happens to be open.
+    add_path_action(&window, "passage-sheet", {
+        let a = app.clone();
+        move |dir| a.new_interlinear(Some(dir))
+    });
+    add_path_action(&window, "passage-notes", {
+        let a = app.clone();
+        move |dir| a.create_piece(&dir, Piece::Notes)
+    });
+    add_path_action(&window, "passage-sermon", {
+        let a = app.clone();
+        move |dir| a.create_piece(&dir, Piece::Sermon)
     });
     add_action(&window, "choose-library", {
         let a = app.clone();
@@ -959,6 +987,17 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
 fn add_action(window: &adw::ApplicationWindow, name: &str, f: impl Fn() + 'static) {
     let a = gio::SimpleAction::new(name, None);
     a.connect_activate(move |_, _| f());
+    window.add_action(&a);
+}
+
+/// An action that is told which folder it is about.
+fn add_path_action(window: &adw::ApplicationWindow, name: &str, f: impl Fn(PathBuf) + 'static) {
+    let a = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+    a.connect_activate(move |_, target| {
+        if let Some(dir) = target.and_then(|v| v.str()) {
+            f(PathBuf::from(dir));
+        }
+    });
     window.add_action(&a);
 }
 
@@ -2838,15 +2877,208 @@ impl App {
         });
     }
 
+    // ---- books and passages ----------------------------------------------
+
+    /// Start a book: a folder of its own with the outline of the whole book in
+    /// it, which is where every passage worked on later will be kept.
+    fn new_book(self: &Rc<Self>) {
+        let name = gtk::Entry::builder()
+            .placeholder_text("Book — e.g. Genesis, or 1 Thessalonians")
+            .activates_default(true)
+            .build();
+        name.set_size_request(320, -1);
+        let dlg = adw::AlertDialog::new(
+            Some("New book"),
+            Some("Outline the whole book first. Each passage you work on is kept beside it."),
+        );
+        dlg.set_extra_child(Some(&name));
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("create", "Create");
+        dlg.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("create"));
+        dlg.set_close_response("cancel");
+        let me = self.clone();
+        dlg.connect_response(None, move |_, answer| {
+            let book = name.text().trim().to_string();
+            // A name is one folder, never a path to somewhere else.
+            if answer != "create" || book.is_empty() || book.contains(std::path::is_separator) {
+                return;
+            }
+            let dir = me.cfg.borrow().outline_dir.join(&book);
+            me.create_outline_at(&dir.join(format!("{book}.md")));
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    /// The folder a new passage goes in: the book the open document belongs
+    /// to, or failing that a folder named for the book in the reference.
+    fn book_folder(&self, book: Option<&str>) -> PathBuf {
+        let root = self.cfg.borrow().outline_dir.clone();
+        let open = self.path.borrow().clone();
+        let beside = open.as_deref().and_then(|p| {
+            // From inside a passage, its book is one folder further up.
+            let dir = match passage::folder_of(p) {
+                Some(passage) => passage.parent()?.to_path_buf(),
+                None => p.parent()?.to_path_buf(),
+            };
+            (dir != root && dir.starts_with(&root)).then_some(dir)
+        });
+        beside.unwrap_or_else(|| root.join(book.unwrap_or("Passages")))
+    }
+
+    /// The book the open outline is about: its folder's name when it has a
+    /// folder of its own, and otherwise its title.
+    fn book_name(&self) -> Option<String> {
+        let root = self.cfg.borrow().outline_dir.clone();
+        let folder = self.path.borrow().as_deref().and_then(|p| {
+            let dir = p.parent()?;
+            (dir != root && dir.starts_with(&root))
+                .then(|| dir.file_name().map(|n| n.to_string_lossy().to_string()))
+                .flatten()
+        });
+        folder.or_else(|| {
+            let title = self.doc.borrow().title.clone()?;
+            Reference::parse(&title).and_then(|r| r.book).or(Some(title))
+        })
+    }
+
+    /// Begin detailed work on some verses of the book: name them, and a place
+    /// is made in the Library for everything that follows. Started from a
+    /// section of the outline, its verses and its name are already filled in;
+    /// both can be changed, because a sermon does not always keep to one
+    /// section.
+    fn work_on_passage(self: &Rc<Self>) {
+        if self.sheet.borrow().is_some() || self.canvas.is_open() || self.path.borrow().is_none() {
+            self.wtitle.set_subtitle("Open the book's outline first — a passage starts from it");
+            return;
+        }
+        let title = self.section_title().unwrap_or_default();
+        let named = crate::reference::in_title(&title);
+        let mut verses = self.current_reference();
+        if let Some(r) = verses.as_mut() {
+            if let Some(book) = self.book_name() {
+                r.book = Some(book);
+            }
+        }
+        let name = named.map(|(_, name)| name).unwrap_or(title);
+
+        let reference = gtk::Entry::builder()
+            .placeholder_text("Verses — e.g. Genesis 18:1-33")
+            .activates_default(true)
+            .build();
+        match &verses {
+            Some(r) => reference.set_text(&r.to_string()),
+            None => {
+                if let Some(book) = self.book_name() {
+                    reference.set_text(&format!("{book} "));
+                }
+            }
+        }
+        let called = gtk::Entry::builder()
+            .placeholder_text("What it is called — optional")
+            .activates_default(true)
+            .text(name)
+            .build();
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        column.set_size_request(380, -1);
+        column.append(&reference);
+        column.append(&called);
+
+        let dlg = adw::AlertDialog::new(
+            Some("Work on a passage"),
+            Some("Its interlinears, diagrams, notes and sermon are kept together under these verses."),
+        );
+        dlg.set_extra_child(Some(&column));
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("create", "Start");
+        dlg.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("create"));
+        dlg.set_close_response("cancel");
+        let me = self.clone();
+        dlg.connect_response(None, move |_, answer| {
+            if answer == "create" {
+                me.create_passage(reference.text().trim(), called.text().trim());
+            }
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    fn create_passage(&self, reference: &str, title: &str) {
+        let Some(verses) = Reference::parse(reference) else {
+            self.toasts.add_toast(adw::Toast::new(&format!(
+                "“{reference}” is not a passage — write it like Genesis 18:1-33"
+            )));
+            return;
+        };
+        let dir = self.book_folder(verses.book.as_deref()).join(passage::folder_name(&verses));
+        let manifest = dir.join(passage::MANIFEST);
+        // Starting a passage twice finds the one already there.
+        if manifest.is_file() {
+            self.refresh_library();
+            self.toasts.add_toast(adw::Toast::new(&format!("{verses} is already in the Library")));
+            return;
+        }
+        let made = Passage::new(verses.to_string(), Some(title.to_string()));
+        if let Err(e) = crate::atomic_write(&manifest, made.to_toml().as_bytes()) {
+            eprintln!("omaverse: could not create {}: {e}", manifest.display());
+            self.toasts.add_toast(adw::Toast::new(&format!("Could not start the passage — {e}")));
+            return;
+        }
+        self.refresh_library();
+        self.toasts.add_toast(adw::Toast::new(&format!(
+            "{verses} is in the Library — add to it with the + beside it"
+        )));
+    }
+
+    /// Open a passage's notes or its sermon, making it first if this is the
+    /// first time. Both are ordinary Markdown, written like any outline.
+    fn create_piece(&self, dir: &Path, piece: Piece) {
+        let path = dir.join(piece.file_name());
+        if !path.exists() {
+            let label = passage::piece_label(&path);
+            let title = match Passage::load(dir) {
+                Some(p) => format!("{} — {label}", p.reference),
+                None => label,
+            };
+            let d = Document { title: Some(title), ..Default::default() };
+            if let Err(e) = crate::atomic_write(&path, parse::serialize(&d).as_bytes()) {
+                eprintln!("omaverse: could not create {}: {e}", path.display());
+                self.toasts.add_toast(adw::Toast::new(&format!("Could not create — {e}")));
+                return;
+            }
+        }
+        self.refresh_library();
+        self.open(&path);
+        self.focus_document();
+    }
+
     /// Start a sheet: say what passage it is, in what language, and paste the
     /// text in. Pasting here rather than afterwards is the point -- the words
     /// have to exist before there is anything to annotate.
-    fn new_interlinear(self: &Rc<Self>) {
+    ///
+    /// Given a passage folder -- or with a document from one already open --
+    /// the sheet belongs to that passage: the verses are filled in, and it is
+    /// saved there under its language without asking where.
+    fn new_interlinear(self: &Rc<Self>, into: Option<PathBuf>) {
+        let into = into.or_else(|| self.path.borrow().as_deref().and_then(passage::folder_of));
+        let home = into.as_ref().and_then(|dir| Passage::load(dir).map(|p| (dir.clone(), p)));
+
         let reference = gtk::Entry::builder()
             .placeholder_text("Passage — e.g. Jude 4, or Romans 8:1-4")
             .build();
+        if let Some((_, passage)) = &home {
+            reference.set_text(&passage.reference);
+        }
 
         let language = gtk::DropDown::from_strings(&["Greek", "Hebrew", "Other"]);
+        // With the Greek already done, the one being started is the Hebrew.
+        if let Some((dir, _)) = &home {
+            let done = |l| dir.join(Piece::Interlinear(l).file_name()).exists();
+            use crate::interlinear::Language::{Greek, Hebrew};
+            if done(Greek) && !done(Hebrew) {
+                language.set_selected(1);
+            }
+        }
         let language_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let language_label = gtk::Label::new(Some("Language"));
         language_label.set_halign(gtk::Align::Start);
@@ -2882,6 +3114,12 @@ impl App {
         column.append(&passage_box);
 
         let dlg = adw::AlertDialog::new(Some("New interlinear"), None);
+        if let Some((_, passage)) = &home {
+            dlg.set_body(&format!(
+                "Kept with {}, under its language. A passage can hold one in Hebrew and one in Greek.",
+                passage.reference
+            ));
+        }
         dlg.set_extra_child(Some(&column));
         dlg.add_response("cancel", "Cancel");
         dlg.add_response("create", "Create");
@@ -2906,7 +3144,13 @@ impl App {
             let buffer = passage.buffer();
             let (start, end) = buffer.bounds();
             let text = buffer.text(&start, &end, false).to_string();
-            me.choose_sheet_path(reference, language, text);
+            match &home {
+                Some((dir, _)) => {
+                    let path = dir.join(Piece::Interlinear(language).file_name());
+                    me.create_sheet_at(&path, &reference, language, &text);
+                }
+                None => me.choose_sheet_path(reference, language, text),
+            }
         });
         dlg.present(Some(&self.window));
     }
@@ -3830,8 +4074,28 @@ impl App {
     fn section_reference_text(&self) -> Option<String> {
         let text = self.full_text();
         let heading = self.section_heading_line()?;
-        let at = Self::section_ref_line(&text, heading)?;
-        docview::ref_marker(text.lines().nth(at)?).map(|r| r.to_string())
+        // The line beneath the heading if there is one, and otherwise the
+        // verses the heading itself ends with.
+        match Self::section_ref_line(&text, heading) {
+            Some(at) => docview::ref_marker(text.lines().nth(at)?).map(|r| r.to_string()),
+            None => {
+                let (reference, _) = crate::reference::in_title(&self.section_title()?)?;
+                Some(reference.range())
+            }
+        }
+    }
+
+    /// The title of the section the cursor is in, as it reads.
+    fn section_title(&self) -> Option<String> {
+        let text = self.full_text();
+        let heading = self.section_heading_line()?;
+        let line = text.lines().nth(heading)?;
+        match docview::classify(&text).get(heading) {
+            Some(docview::Line::Heading { marker, .. }) => {
+                Some(line.chars().skip(*marker).collect::<String>().trim().to_string())
+            }
+            _ => None,
+        }
     }
 
     /// The line carrying a section's reference marker, if it has one. The
@@ -4137,6 +4401,14 @@ impl App {
         let reference = sheet.reference.clone();
         let diagram = Diagram::from_interlinear(&sheet, source);
 
+        // In a passage the diagram goes beside its sheet under the same
+        // language, so there is nothing to ask.
+        let home = self.path.borrow().as_deref().and_then(passage::folder_of);
+        if let Some(dir) = home {
+            self.create_diagram_at(&dir.join(Piece::Diagram(sheet.language).file_name()), diagram);
+            return;
+        }
+
         let safe: String = reference
             .chars()
             .map(|c| if std::path::is_separator(c) || c == ':' { '-' } else { c })
@@ -4365,7 +4637,27 @@ impl App {
             }
             for e in &g.entries {
                 paths.push(Some(e.path.clone()));
-                self.libbox.append(&entry_row(&e.title, Some(e.kind)));
+                self.libbox.append(&entry_row(&e.title, Some(e.kind), false));
+            }
+            for worked in &g.passages {
+                paths.push(None);
+                // Under a book the verses are enough; a passage in no book
+                // has to say which book it means.
+                let label = match &g.name {
+                    Some(_) => worked.passage.label(),
+                    None => match &worked.passage.title {
+                        Some(t) => format!("{} — {t}", worked.passage.reference),
+                        None => worked.passage.reference.clone(),
+                    },
+                };
+                self.libbox.append(&passage_row(&label, &worked.dir));
+                for e in &worked.entries {
+                    paths.push(Some(e.path.clone()));
+                    // By what it is, not by its own title: that is the
+                    // passage's reference, which the heading above already says.
+                    let piece = passage::piece_label(&e.path);
+                    self.libbox.append(&entry_row(&piece, None, true));
+                }
             }
         }
         let outside: Vec<PathBuf> = self
@@ -4379,7 +4671,7 @@ impl App {
             paths.push(None);
             self.libbox.append(&plain_row("RECENT", &["oma-group"], false));
             for p in outside {
-                let row = entry_row(&library::title_of(&p), library::kind_of(&p));
+                let row = entry_row(&library::title_of(&p), library::kind_of(&p), false);
                 row.set_tooltip_text(Some(&self.pretty(&p)));
                 paths.push(Some(p));
                 self.libbox.append(&row);
@@ -4625,15 +4917,15 @@ fn triangle(cr: &gtk4::cairo::Context, x: f64, y: f64, open: bool) {
 /// A document in the sidebar. An interlinear and the diagram made from it carry
 /// the same reference, so the kind is spelled out beside the title rather than
 /// left to be guessed.
-fn entry_row(title: &str, kind: Option<library::Kind>) -> gtk::ListBoxRow {
+fn entry_row(title: &str, kind: Option<library::Kind>, nested: bool) -> gtk::ListBoxRow {
     let label = gtk::Label::builder()
         .label(title)
         .xalign(0.0)
         .hexpand(true)
         .ellipsize(pango::EllipsizeMode::End)
-        .margin_start(12)
-        .margin_top(6)
-        .margin_bottom(6)
+        .margin_start(if nested { 28 } else { 12 })
+        .margin_top(if nested { 4 } else { 6 })
+        .margin_bottom(if nested { 4 } else { 6 })
         .build();
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     line.set_margin_end(12);
@@ -4650,6 +4942,51 @@ fn entry_row(title: &str, kind: Option<library::Kind>) -> gtk::ListBoxRow {
     }
     let row = gtk::ListBoxRow::new();
     row.set_child(Some(&line));
+    row
+}
+
+/// A passage in the Library: its verses, and a + for starting the next piece
+/// of work on it.
+fn passage_row(label: &str, dir: &Path) -> gtk::ListBoxRow {
+    let name = gtk::Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(pango::EllipsizeMode::End)
+        .margin_start(12)
+        .build();
+    name.add_css_class("oma-passage");
+    name.set_tooltip_text(Some(label));
+
+    let target = dir.to_string_lossy().to_string().to_variant();
+    let menu = gio::Menu::new();
+    for (text, action) in [
+        ("New interlinear…", "win.passage-sheet"),
+        ("Notes", "win.passage-notes"),
+        ("Sermon", "win.passage-sermon"),
+    ] {
+        let item = gio::MenuItem::new(Some(text), None);
+        item.set_action_and_target_value(Some(action), Some(&target));
+        menu.append_item(&item);
+    }
+    let add = gtk::MenuButton::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Add to this passage")
+        .menu_model(&menu)
+        .valign(gtk::Align::Center)
+        .build();
+    add.add_css_class("flat");
+    add.add_css_class("oma-passage-add");
+
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    line.set_margin_end(6);
+    line.set_margin_top(4);
+    line.append(&name);
+    line.append(&add);
+    let row = gtk::ListBoxRow::new();
+    row.set_child(Some(&line));
+    row.set_selectable(false);
+    row.set_activatable(false);
     row
 }
 

@@ -2,6 +2,7 @@
 //! immediate subfolder. Mirrors how `Biblical Studies/` is already organised
 //! (New Testament / Old Testament / ...).
 
+use crate::passage::Passage;
 use crate::reference::Reference;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,8 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     match path.extension()?.to_str()? {
         "md" => Some(Kind::Outline),
         "toml" => match read_head(path, 512) {
+            // A passage's manifest says what a folder is; it is not a document.
+            Ok(head) if crate::passage::is_manifest(&head) => None,
             Ok(head) if crate::diagram::is_diagram(&head) => Some(Kind::Diagram),
             _ => Some(Kind::Interlinear),
         },
@@ -38,7 +41,30 @@ pub struct Entry {
 pub struct Group {
     /// `None` for files sitting directly in the outline directory.
     pub name: Option<String>,
+    /// The documents that are the group's own: for a book, its outline.
     pub entries: Vec<Entry>,
+    /// The passages worked on inside it, in the order they fall in the book.
+    pub passages: Vec<Worked>,
+}
+
+/// A passage folder and what has been made for it so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worked {
+    pub dir: PathBuf,
+    pub passage: Passage,
+    pub entries: Vec<Entry>,
+}
+
+impl Group {
+    /// Every document in the group, its own and its passages' alike, each with
+    /// the passage it belongs to.
+    pub fn documents(&self) -> impl Iterator<Item = (&Entry, Option<&Passage>)> {
+        self.entries.iter().map(|e| (e, None)).chain(
+            self.passages
+                .iter()
+                .flat_map(|w| w.entries.iter().map(move |e| (e, Some(&w.passage)))),
+        )
+    }
 }
 
 /// A document's display title: its `# ` heading if it has one, else a tidied
@@ -113,33 +139,83 @@ fn read_head(path: &Path, limit: usize) -> std::io::Result<String> {
 const MAX_DEPTH: usize = 4;
 
 pub fn scan(root: &Path) -> Vec<Group> {
-    let mut ungrouped: Vec<Entry> = Vec::new();
+    let mut loose = Group { name: None, entries: Vec::new(), passages: Vec::new() };
     let mut groups: Vec<Group> = Vec::new();
-    collect(root, root, 0, &mut ungrouped, &mut groups);
+    collect(root, root, 0, &mut loose, &mut groups);
 
-    for g in &mut groups {
+    groups.sort_by_key(|g| g.name.as_deref().unwrap_or("").to_lowercase());
+    for g in groups.iter_mut().chain(std::iter::once(&mut loose)) {
         g.entries.sort_by_key(|a| a.title.to_lowercase());
+        // Passages in the order they fall in the book, which is the order
+        // they are preached in. One whose verses cannot be read goes last.
+        g.passages.sort_by_key(|w| {
+            let at = Reference::parse(&w.passage.reference).map(|r| (r.start, r.end));
+            (at.is_none(), at, w.passage.reference.to_lowercase())
+        });
+        for w in &mut g.passages {
+            w.entries.sort_by_key(|e| piece_order(&e.path));
+        }
     }
-    groups.sort_by(|a, b| {
-        a.name.as_deref().unwrap_or("").to_lowercase().cmp(&b.name.as_deref().unwrap_or("").to_lowercase())
-    });
-    ungrouped.sort_by_key(|a| a.title.to_lowercase());
 
+    let filled = |g: &Group| !g.entries.is_empty() || !g.passages.is_empty();
     let mut out = Vec::new();
-    if !ungrouped.is_empty() {
-        out.push(Group { name: None, entries: ungrouped });
+    if filled(&loose) {
+        out.push(loose);
     }
-    out.extend(groups.into_iter().filter(|g| !g.entries.is_empty()));
+    out.extend(groups.into_iter().filter(filled));
     out
 }
 
-fn collect(
+/// Where a piece comes in its passage: the order the work is done in. An
+/// interlinear, then the diagram made from it, language by language; then the
+/// notes, and the sermon last.
+fn piece_order(path: &Path) -> (u8, String) {
+    let name = crate::passage::piece_label(path).to_lowercase();
+    let step = if name.ends_with("interlinear") {
+        0
+    } else if name.ends_with("diagram") {
+        1
+    } else if name.ends_with("translation") {
+        2
+    } else if name == "notes" {
+        4
+    } else if name == "sermon" {
+        5
+    } else {
+        3
+    };
+    // Language first, so a Greek sheet sits with the Greek diagram.
+    let language = name.split(' ').next().unwrap_or("").to_string();
+    match step {
+        0..=2 => (0, format!("{language} {step}")),
+        _ => (step, name),
+    }
+}
+
+/// The group a path belongs to: the first folder below the root, unless that
+/// folder is itself the passage, which then belongs to no book.
+fn group_for<'a>(
     root: &Path,
-    dir: &Path,
-    depth: usize,
-    ungrouped: &mut Vec<Entry>,
-    groups: &mut Vec<Group>,
-) {
+    owner: &Path,
+    loose: &'a mut Group,
+    groups: &'a mut Vec<Group>,
+) -> &'a mut Group {
+    let first = owner
+        .strip_prefix(root)
+        .ok()
+        .and_then(|r| r.components().next())
+        .map(|c| c.as_os_str().to_string_lossy().to_string());
+    let Some(name) = first else { return loose };
+    match groups.iter().position(|g| g.name.as_deref() == Some(&name)) {
+        Some(i) => &mut groups[i],
+        None => {
+            groups.push(Group { name: Some(name), entries: Vec::new(), passages: Vec::new() });
+            groups.last_mut().expect("just pushed")
+        }
+    }
+}
+
+fn collect(root: &Path, dir: &Path, depth: usize, loose: &mut Group, groups: &mut Vec<Group>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -147,6 +223,11 @@ fn collect(
         Ok(rd) => rd,
         Err(_) => return,
     };
+    // A folder holding a manifest is a passage: its documents are listed
+    // under it rather than loose in the book. It shows even while empty,
+    // because a passage just started has nothing in it yet.
+    let passage = Passage::load(dir);
+    let mut found: Vec<Entry> = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().to_string();
@@ -154,21 +235,26 @@ fn collect(
             continue;
         }
         if path.is_dir() {
-            collect(root, &path, depth + 1, ungrouped, groups);
+            collect(root, &path, depth + 1, loose, groups);
         } else if let Some(kind) = kind_of(&path) {
-            let entry = Entry { title: title_of(&path), path: path.clone(), kind };
-            // Group by the first path component below the root.
-            match path.strip_prefix(root).ok().and_then(|r| r.parent()).and_then(|p| p.components().next()) {
-                Some(c) => {
-                    let g = c.as_os_str().to_string_lossy().to_string();
-                    match groups.iter_mut().find(|x| x.name.as_deref() == Some(&g)) {
-                        Some(existing) => existing.entries.push(entry),
-                        None => groups.push(Group { name: Some(g), entries: vec![entry] }),
-                    }
-                }
-                None => ungrouped.push(entry),
-            }
+            found.push(Entry { title: title_of(&path), path, kind });
         }
+    }
+    match passage {
+        Some(passage) => {
+            // The group is found from the folder above: a passage directly
+            // under the root has no book to sit in.
+            let above = dir.parent().unwrap_or(root);
+            group_for(root, above, loose, groups).passages.push(Worked {
+                dir: dir.to_path_buf(),
+                passage,
+                entries: found,
+            });
+        }
+        None if !found.is_empty() => {
+            group_for(root, dir, loose, groups).entries.extend(found);
+        }
+        None => {}
     }
 }
 
@@ -204,15 +290,33 @@ impl Covered {
 pub fn covered(root: &Path) -> Vec<Covered> {
     let mut out = Vec::new();
     for group in scan(root) {
-        for entry in group.entries {
-            collect_references(&entry, &mut out);
+        for (entry, passage) in group.documents() {
+            collect_references(entry, passage, &mut out);
         }
     }
     out
 }
 
-fn collect_references(entry: &Entry, out: &mut Vec<Covered>) {
+fn collect_references(entry: &Entry, passage: Option<&Passage>, out: &mut Vec<Covered>) {
     let Ok(text) = std::fs::read_to_string(&entry.path) else { return };
+    // Notes and a sermon say nothing of their own about which verses they are
+    // on. They are on the verses of the passage they are kept with.
+    if let (Kind::Outline, Some(passage)) = (entry.kind, passage) {
+        if let Some(reference) = Reference::parse(&passage.reference) {
+            out.push(Covered {
+                path: entry.path.clone(),
+                kind: entry.kind,
+                title: format!(
+                    "{} — {}",
+                    passage.reference,
+                    crate::passage::piece_label(&entry.path)
+                ),
+                section: None,
+                reference,
+            });
+            return;
+        }
+    }
     match entry.kind {
         Kind::Outline => {
             // The book is usually named once, by the document; a section says
@@ -237,10 +341,20 @@ fn collect_references(entry: &Entry, out: &mut Vec<Covered>) {
         Kind::Interlinear | Kind::Diagram => {
             // Their reference is the title: it is what they are named by.
             if let Some(reference) = Reference::parse(&entry.title) {
+                // In a passage there may be a Hebrew one and a Greek one on
+                // the same verses, so each says which it is.
+                let title = match passage {
+                    Some(_) => format!(
+                        "{} — {}",
+                        entry.title,
+                        crate::passage::piece_label(&entry.path)
+                    ),
+                    None => entry.title.clone(),
+                };
                 out.push(Covered {
                     path: entry.path.clone(),
                     kind: entry.kind,
-                    title: entry.title.clone(),
+                    title,
                     section: None,
                     reference,
                 });
@@ -295,8 +409,8 @@ pub fn search(root: &Path, query: &str) -> Vec<Hit> {
     }
     let mut out = Vec::new();
     for group in scan(root) {
-        for entry in group.entries {
-            search_one(&entry, &needle, &mut out);
+        for (entry, _) in group.documents() {
+            search_one(entry, &needle, &mut out);
         }
     }
     out
@@ -598,4 +712,75 @@ Mercy to you, and peace, and love.
     fn missing_directory_is_empty_not_an_error() {
         assert!(scan(Path::new("/nonexistent/outlines")).is_empty());
     }
+    #[test]
+    fn a_book_lists_its_outline_then_its_passages_in_order() {
+        use crate::passage::{Passage, MANIFEST};
+        let d = std::env::temp_dir().join(format!("omaverse-books-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let passage = |folder: &str, reference: &str| {
+            let dir = d.join("Genesis").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(MANIFEST), Passage::new(reference, None).to_toml()).unwrap();
+            dir
+        };
+        std::fs::create_dir_all(d.join("Genesis")).unwrap();
+        std::fs::write(d.join("Genesis/Genesis.md"), "---\ntitle: Genesis\n---\n").unwrap();
+        let later = passage("21.1-8", "Genesis 21:1-8");
+        let earlier = passage("18.1-33", "Genesis 18:1-33");
+        let sheet = |language: &str| format!("reference = \"Genesis 18:1-33\"\nlanguage = \"{language}\"\n");
+        std::fs::write(earlier.join("Sermon.md"), "").unwrap();
+        std::fs::write(earlier.join("Hebrew interlinear.toml"), sheet("hebrew")).unwrap();
+        std::fs::write(earlier.join("Greek diagram.toml"), "kind = \"diagram\"\nreference = \"Genesis 18:1-33\"\n").unwrap();
+        std::fs::write(earlier.join("Greek interlinear.toml"), sheet("greek")).unwrap();
+        std::fs::write(earlier.join("Notes.md"), "").unwrap();
+
+        let groups = scan(&d);
+        assert_eq!(groups.len(), 1);
+        let book = &groups[0];
+        assert_eq!(book.name.as_deref(), Some("Genesis"));
+        assert_eq!(book.entries.len(), 1, "only the outline is the book's own");
+        assert_eq!(book.entries[0].title, "Genesis");
+
+        let order: Vec<_> = book.passages.iter().map(|w| w.passage.label()).collect();
+        assert_eq!(order, ["18:1-33", "21:1-8"], "as they fall in the book, not as named");
+        assert_eq!(book.passages[1].dir, later);
+        assert!(book.passages[1].entries.is_empty(), "a passage just started still shows");
+
+        let pieces: Vec<_> = book.passages[0]
+            .entries
+            .iter()
+            .map(|e| crate::passage::piece_label(&e.path))
+            .collect();
+        assert_eq!(
+            pieces,
+            ["Greek interlinear", "Greek diagram", "Hebrew interlinear", "Notes", "Sermon"],
+            "each language's pair together, in the order the work is done"
+        );
+        assert_eq!(book.documents().count(), 6);
+
+        // Notes and a sermon are on the verses of the passage they sit in.
+        let all = covered(&d);
+        let sermon = all.iter().find(|c| c.path.ends_with("Sermon.md")).unwrap();
+        assert_eq!(sermon.reference, Reference::parse("Genesis 18:1-33").unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_passage_outside_any_book_is_still_a_passage() {
+        use crate::passage::{Passage, MANIFEST};
+        let d = std::env::temp_dir().join(format!("omaverse-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let dir = d.join("Jude 3-4");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MANIFEST), Passage::new("Jude 3-4", None).to_toml()).unwrap();
+        std::fs::write(dir.join("Notes.md"), "").unwrap();
+
+        let groups = scan(&d);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, None, "not a book called 'Jude 3-4'");
+        assert_eq!(groups[0].passages.len(), 1);
+        assert_eq!(groups[0].passages[0].entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }

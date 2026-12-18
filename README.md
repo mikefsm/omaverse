@@ -98,6 +98,44 @@ cargo build --release
 ./target/release/omaverse path/to/romans.md
 ```
 
+### Books and passages
+
+A book is outlined whole, then worked a passage at a time. **New book** in the +
+menu makes a folder for the book with its outline in it. From any section of
+that outline, **Work on this passage…** in the document menu starts a passage:
+the verses and the name are read from the section's title, as in `The Flood —
+6:9-22`, and both can be changed, because a sermon does not always keep to one
+section.
+
+A passage is a folder beside the outline, holding everything made for those
+verses:
+
+```
+Genesis/
+  Genesis.md
+  18.1-33/
+    passage.toml
+    Greek interlinear.toml
+    Greek diagram.toml
+    Hebrew interlinear.toml
+    Hebrew diagram.toml
+    Notes.md
+    Sermon.md
+```
+
+The Library lists a book's outline, then its passages in the order they fall in
+the book. The + beside a passage adds to it: an interlinear, the notes, the
+sermon. An interlinear started there is saved under its language without asking
+where, and the diagram made from it goes beside it, so an Old Testament passage
+can hold a Hebrew pair and a Greek pair. Notes and the sermon are ordinary
+Markdown, written like any outline.
+
+`passage.toml` is what makes a folder a passage, and all it says is which verses
+these are and what they are called. **Related** finds a passage's pieces from
+any section of the outline that covers the same verses.
+
+What comes next is in `ROADMAP.md`.
+
 ### Where your documents live
 
 On first run Omaverse creates `~/Documents/Omaverse` and scans it, recursively,

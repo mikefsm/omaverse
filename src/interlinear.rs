@@ -31,6 +31,15 @@ impl Language {
         matches!(self, Language::Hebrew)
     }
 
+    /// How the language is named in a list and in a file name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::Hebrew => "Hebrew",
+            Language::Greek => "Greek",
+            Language::Other => "Other",
+        }
+    }
+
     pub fn of(name: &str) -> Language {
         match name.trim().to_lowercase().as_str() {
             "hebrew" | "he" | "hbo" => Language::Hebrew,

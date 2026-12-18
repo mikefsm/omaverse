@@ -43,16 +43,39 @@ pub fn ref_marker(line: &str) -> Option<&str> {
 /// Every section of an outline that names a passage, as (heading, reference
 /// text). Sections without one are left out: a reference is something you add
 /// where it is useful, not a field to fill in everywhere.
+///
+/// A section names its passage either in a `<!-- ref: … -->` line beneath the
+/// heading or at the end of the heading itself, as in `The Flood — 6:9-22`.
+/// The line beneath wins when both are there, since it was put there on
+/// purpose.
 pub fn section_references(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    // Whether the section being read has already been given its reference.
+    let mut marked = true;
     let mut heading = String::new();
     for (line, kind) in text.lines().zip(classify(text)) {
         match kind {
             Line::Heading { marker, .. } => {
-                heading = line.get(marker..).unwrap_or("").trim().to_string();
+                let title = line.get(marker..).unwrap_or("").trim();
+                marked = false;
+                match crate::reference::in_title(title) {
+                    Some((reference, name)) => {
+                        heading = name;
+                        out.push((heading.clone(), reference.range()));
+                    }
+                    None => {
+                        heading = title.to_string();
+                        marked = true;
+                    }
+                }
             }
             Line::Ref => {
                 if let Some(r) = ref_marker(line) {
+                    // Replace what the title said, rather than list it twice.
+                    if !marked {
+                        out.pop();
+                        marked = true;
+                    }
                     out.push((heading.clone(), r.to_string()));
                 }
             }
@@ -870,6 +893,19 @@ Placeholder sentence for the second part.
         assert_eq!(heading_padding("# a\n\n", "# b\n"), ("", "\n\n"));
         assert_eq!(heading_padding("# a\n", "\n# b\n"), ("\n", "\n"));
         assert_eq!(heading_padding("# a\n\nbody", ""), ("\n\n", "\n"), "end of the file");
+    }
+
+    #[test]
+    fn a_reference_at_the_end_of_a_title_counts_too() {
+        let text = "# The Flood — 6:9-22\n\nProse.\n\n# Babel — 11:1-9\n<!-- ref: 11:1-4 -->\n\n# Day One\n";
+        assert_eq!(
+            section_references(text),
+            vec![
+                ("The Flood".to_string(), "6:9-22".to_string()),
+                ("Babel".to_string(), "11:1-4".to_string()),
+            ],
+            "the line beneath wins, and a title without verses names nothing"
+        );
     }
 
 }
