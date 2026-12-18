@@ -73,6 +73,23 @@ impl Preset {
         }
     }
 
+    /// What the stroke is for, said the way a grammar book would.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Preset::Base => "The line a clause sits on: subject, verb, and object along it",
+            Preset::Divider => "Crosses the baseline between the subject and the verb",
+            Preset::Stop => "Stands on the baseline before a direct object, without crossing it",
+            Preset::Lean => "Leans back toward the subject before a predicate noun or adjective",
+            Preset::Slant => "Hangs below a word to carry an adjective, adverb, or article",
+            Preset::Riser => "Lifts a participle or infinitive up off its line",
+            Preset::DottedDrop => "Joins compound parts, with the conjunction written along it",
+            Preset::DottedSlant => {
+                "Joins a subordinate clause to the word it modifies, with the \
+                 relative or subordinating word along it"
+            }
+        }
+    }
+
     pub fn stroke(self) -> Stroke {
         match self {
             Preset::DottedDrop | Preset::DottedSlant => Stroke::Dotted,

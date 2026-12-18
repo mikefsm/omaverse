@@ -123,7 +123,7 @@ impl Canvas {
         for preset in Preset::all() {
             let b = gtk::ToggleButton::new();
             b.set_child(Some(&stroke_icon(preset)));
-            b.set_tooltip_text(Some(preset.label()));
+            b.set_tooltip_text(Some(&format!("{}\n{}", preset.label(), preset.hint())));
             palette.append(&b);
             buttons.push((preset, b));
         }
