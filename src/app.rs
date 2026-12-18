@@ -108,8 +108,9 @@ pub struct App {
     /// capture phase, so without this it intercepts Tab and Escape on their way
     /// down and the popover never sees them.
     note_open: Cell<bool>,
-    /// The fold triangles drawn beside the text.
+    /// The disclosure triangles, painted over the text beside each title.
     gutter: RefCell<Option<gtk::DrawingArea>>,
+    doc_overlay: gtk::Overlay,
     /// Shown only while an interlinear is open.
     to_diagram: gtk::Button,
     /// Shown whenever a document is open.
@@ -139,6 +140,17 @@ pub struct App {
     /// A section lifted by Cut, waiting to be pasted. Kept here rather than on
     /// the system clipboard so cutting a section never clobbers what you copied.
     clipboard: RefCell<Option<crate::model::Node>>,
+}
+
+/// What a toggle edit did to the headings, so the closed toggles after it can
+/// be carried across to where they have moved.
+enum Change {
+    /// A heading now stands on this buffer line where there was none.
+    Added { line: usize },
+    /// The heading at this position in the document walk was cut in two.
+    Split { at: usize },
+    /// The heading at this position in the document walk is gone.
+    Removed { at: usize },
 }
 
 /// A folded-away section. GtkTextView has no real folding -- an `invisible` tag
@@ -233,10 +245,15 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         .child(&view)
         .build();
 
+    // The disclosure triangles are painted over the text rather than into it,
+    // so they can sit right beside each title without being part of the file.
+    let doc_overlay = gtk::Overlay::new();
+    doc_overlay.set_child(Some(&doc_scroll));
+
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&outline_scroll)
-        .end_child(&doc_scroll)
+        .end_child(&doc_overlay)
         .resize_start_child(false)
         .shrink_start_child(false)
         .shrink_end_child(false)
@@ -410,6 +427,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         conflict_asked: Cell::new(false),
         note_open: Cell::new(false),
         gutter: RefCell::new(None),
+        doc_overlay: doc_overlay.clone(),
         grid,
         sheet: RefCell::new(None),
         canvas,
@@ -470,6 +488,15 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         doc_scroll.vadjustment().connect_value_changed(move |_| {
             a.dirty_style.set(true);
             a.queue_gutter();
+        });
+    }
+    {
+        // The page growing or shrinking moves every title below the change.
+        let a = app.clone();
+        doc_scroll.vadjustment().connect_changed(move |_| {
+            if let Some(area) = a.gutter.borrow().as_ref() {
+                area.queue_draw();
+            }
         });
     }
     {
@@ -617,10 +644,37 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
-            // Ctrl+Enter splits here rather than returning to the outline, which
-            // Escape already does. Alt+Enter is not available: omarchy binds it.
-            if enter && ctrl {
+            // The keys a Notion toggle list answers to. Ctrl+Enter opens and
+            // closes the toggle the cursor is in; splitting a section at the
+            // cursor, which used to live there, moves to Ctrl+Shift+Enter.
+            // Alt+Enter is not available: omarchy binds it.
+            if enter && ctrl && shift {
                 a.split_at_cursor();
+                return glib::Propagation::Stop;
+            }
+            if enter && ctrl {
+                a.toggle_at_cursor();
+                return glib::Propagation::Stop;
+            }
+            if ctrl && alt && (key == gdk::Key::t || key == gdk::Key::T) {
+                a.toggle_all();
+                return glib::Propagation::Stop;
+            }
+            // Ctrl+Shift+7 turns the line into a toggle, as it does in Notion.
+            // With Shift held the key arrives as whatever sits above the 7.
+            if ctrl && shift && (key == gdk::Key::_7 || key == gdk::Key::ampersand) {
+                a.line_to_toggle(false);
+                return glib::Propagation::Stop;
+            }
+            let plain = !ctrl && !alt && !shift;
+            if plain && enter && a.enter_in_toggle() {
+                return glib::Propagation::Stop;
+            }
+            if plain && key == gdk::Key::BackSpace && a.backspace_in_toggle() {
+                return glib::Propagation::Stop;
+            }
+            // `> ` at the start of a line starts a toggle.
+            if plain && key == gdk::Key::space && a.line_to_toggle(true) {
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::Escape {
@@ -1143,39 +1197,57 @@ impl App {
         !node.children.is_empty() || !node.body.trim().is_empty()
     }
 
-    /// Triangles live in the text view's own left gutter, so they sit beside
-    /// each heading and scroll with it without being part of the text -- putting
-    /// a marker character in the buffer would write it to the file.
+    /// Every toggle carries a triangle just left of its title, whether or not
+    /// there is anything in it yet. They are painted on a layer over the text
+    /// view rather than written into the text -- a marker character in the
+    /// buffer would end up in the file.
     fn install_gutter(self: &Rc<Self>) {
         let area = gtk::DrawingArea::new();
-        area.set_size_request(22, -1);
+        // Painted only: clicks fall through to the text beneath, and the
+        // gesture below picks out the ones that land on a triangle.
+        area.set_can_target(false);
         {
             let me = self.clone();
             area.set_draw_func(move |area, cr, _, _| me.draw_gutter(area, cr));
         }
+        self.doc_overlay.add_overlay(&area);
         {
             let me = self.clone();
             let click = gtk::GestureClick::new();
-            click.connect_released(move |_, _, _, y| me.toggle_fold_at(y));
-            area.add_controller(click);
+            // Ahead of the text view's own handling, so a click on a triangle
+            // opens or closes the toggle instead of moving the cursor.
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.connect_pressed(move |gesture, _, x, y| {
+                let Some(path) = me.triangle_under(x, y) else { return };
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                // Folding rewrites the buffer the click landed on. Doing that
+                // inside the gesture is the shape that hung the app on a drag,
+                // so it waits until the gesture has finished.
+                let me = me.clone();
+                glib::idle_add_local_once(move || me.toggle_fold(&path));
+            });
+            self.view.add_controller(click);
         }
-        self.view.set_gutter(gtk::TextWindowType::Left, Some(&area));
         *self.gutter.borrow_mut() = Some(area);
     }
 
     fn queue_gutter(&self) {
-        if let Some(area) = self.gutter.borrow().as_ref() {
-            area.queue_draw();
-        }
+        let Some(area) = self.gutter.borrow().clone() else { return };
+        area.queue_draw();
+        // And once more when the text view has caught up. It lays lines out
+        // lazily, so straight after a fold the lines further down still
+        // report where they used to be, and triangles drawn now would be left
+        // hanging beside nothing.
+        glib::timeout_add_local_once(Duration::from_millis(90), move || area.queue_draw());
     }
 
-    /// Heading lines currently on screen, with the path and foldability of each.
+    /// Heading lines currently on screen: the buffer line, the section's path,
+    /// and whether it holds anything.
     fn visible_headings(&self) -> Vec<(i32, NodePath, bool)> {
         // Line numbers come from the buffer, which is what is on screen. Whether
-        // a section can be folded comes from the whole document: folding removes
-        // a section's contents from the buffer, so judging by the buffer would
-        // make an already-folded section look empty and drop its triangle --
-        // leaving no way to reopen it.
+        // a section holds anything comes from the whole document: folding
+        // removes a section's contents from the buffer, so judging by the
+        // buffer would make every closed toggle look empty.
         let text = self.text();
         let onscreen = parse::parse(&text);
         let walk = onscreen.walk();
@@ -1192,50 +1264,45 @@ impl App {
             .collect()
     }
 
+    /// Where the triangle for the heading on `line` is centred, in the text
+    /// view's own coordinates: just left of the first letter of the title.
+    fn triangle_spot(&self, line: i32) -> Option<(f64, f64)> {
+        // The start of the line, not the first letter after the marker. GTK
+        // lays a line out without its hidden characters but still counts them
+        // when asked where an iter is, so asking about the first visible
+        // letter answers with a spot as many letters too far right as there
+        // are hashes hidden. The line start has nothing hidden before it.
+        let at = self.buffer.iter_at_line(line)?;
+        let spot = self.view.iter_location(&at);
+        let (x, y) = self
+            .view
+            .buffer_to_window_coords(gtk::TextWindowType::Widget, spot.x(), spot.y());
+        Some((x as f64 - 11.0, y as f64 + spot.height() as f64 / 2.0))
+    }
+
     fn draw_gutter(&self, area: &gtk::DrawingArea, cr: &gtk4::cairo::Context) {
         let collapsed = self.dstate.borrow().collapsed.clone();
         let colour = area.color();
-        cr.set_source_rgba(
-            colour.red() as f64,
-            colour.green() as f64,
-            colour.blue() as f64,
-            0.5,
-        );
-        for (line, path, foldable) in self.visible_headings() {
-            if !foldable {
-                continue;
-            }
-            let Some(iter) = self.buffer.iter_at_line(line) else { continue };
-            let (y, height) = self.view.line_yrange(&iter);
-            let (_, wy) = self
-                .view
-                .buffer_to_window_coords(gtk::TextWindowType::Left, 0, y);
-            let middle = wy as f64 + height as f64 / 2.0;
-            triangle(cr, 11.0, middle, !collapsed.contains(&path_key(&path)));
+        for (line, path, holds_something) in self.visible_headings() {
+            let Some((x, y)) = self.triangle_spot(line) else { continue };
+            // An empty toggle still has its triangle, only fainter.
+            cr.set_source_rgba(
+                colour.red() as f64,
+                colour.green() as f64,
+                colour.blue() as f64,
+                if holds_something { 0.6 } else { 0.28 },
+            );
+            triangle(cr, x, y, !collapsed.contains(&path_key(&path)));
+            let _ = cr.fill();
         }
-        let _ = cr.fill();
     }
 
-    fn toggle_fold_at(self: &Rc<Self>, y: f64) {
-        let (_, by) = self
-            .view
-            .window_to_buffer_coords(gtk::TextWindowType::Left, 0, y as i32);
-        let (iter, _) = self.view.line_at_y(by);
-        let Some((_, path, foldable)) = self
-            .visible_headings()
-            .into_iter()
-            .find(|(line, _, _)| *line == iter.line())
-        else {
-            return;
-        };
-        if !foldable {
-            return;
-        }
-        // Folding rewrites the buffer this gutter is drawn against. Doing that
-        // inside the click is the shape that hung the app on a drag, so it waits
-        // until the gesture has finished.
-        let me = self.clone();
-        glib::idle_add_local_once(move || me.toggle_fold(&path));
+    /// The toggle whose triangle is under the pointer, if there is one.
+    fn triangle_under(&self, x: f64, y: f64) -> Option<NodePath> {
+        self.visible_headings().into_iter().find_map(|(line, path, _)| {
+            let (cx, cy) = self.triangle_spot(line)?;
+            ((x - cx).abs() <= 10.0 && (y - cy).abs() <= 11.0).then_some(path)
+        })
     }
 
     /// Fold or unfold a section, keeping the outline and the gutter in step.
@@ -1258,6 +1325,360 @@ impl App {
     /// Whether this section has anything under it to fold away.
     fn is_foldable(&self, path: &[usize]) -> bool {
         self.doc.borrow().get(path).map(Self::foldable).unwrap_or(false)
+    }
+
+    // ---- toggles ----------------------------------------------------------
+    //
+    // The keys a Notion toggle list answers to, applied to headings. Each edit
+    // is made in the text where the cursor is, never by rebuilding the buffer,
+    // so typing stays quick and the closed toggles around it stay closed.
+
+    /// The section a buffer line belongs to: the line its heading is on, and
+    /// its path. Read from the buffer, where every heading still on screen has
+    /// the same path it has in the whole document.
+    fn toggle_at_line(&self, line: usize) -> Option<(usize, NodePath)> {
+        let text = self.text();
+        let heads = docview::heading_lines(&text);
+        let idx = heads.iter().rposition(|&l| l <= line)?;
+        let path = parse::parse(&text).walk().get(idx)?.0.clone();
+        Some((heads[idx], path))
+    }
+
+    /// Which sections are closed, as positions in a walk of the whole
+    /// document. A position survives an edit that a path does not: adding or
+    /// removing one heading moves everything after it by exactly one.
+    fn collapsed_positions(&self, full: &Document) -> Vec<usize> {
+        let st = self.dstate.borrow();
+        full.walk()
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, _))| st.collapsed.contains(&path_key(p)))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Finish an edit that added or removed a heading: carry every closed
+    /// toggle across to its new path, then let the outline catch up.
+    fn settle_toggle_edit(&self, closed: Vec<usize>, change: Change) {
+        let full = parse::parse(&self.full_text());
+        let walk = full.walk();
+        let position_of = |line: usize| {
+            self.toggle_at_line(line)
+                .and_then(|(_, p)| walk.iter().position(|(q, _)| *q == p))
+        };
+        let moved: Vec<usize> = match change {
+            Change::Added { line } => {
+                let at = position_of(line).unwrap_or(usize::MAX);
+                closed.into_iter().map(|i| if i >= at { i + 1 } else { i }).collect()
+            }
+            // The second half of a split title takes the contents with it,
+            // so it takes the closed state too.
+            Change::Split { at } => {
+                closed.into_iter().map(|i| if i >= at { i + 1 } else { i }).collect()
+            }
+            Change::Removed { at } => closed
+                .into_iter()
+                .filter(|&i| i != at)
+                .map(|i| if i > at { i - 1 } else { i })
+                .collect(),
+        };
+        {
+            let mut st = self.dstate.borrow_mut();
+            st.collapsed = moved
+                .iter()
+                .filter_map(|&i| walk.get(i))
+                .map(|(p, _)| path_key(p))
+                .collect();
+            // A title turned back into text joins the section above it. If
+            // that one is closed it opens, or the words would vanish as typed.
+            if matches!(change, Change::Removed { .. }) {
+                if let Some((_, p)) = self.toggle_at_line(self.cursor_line() as usize) {
+                    st.collapsed.remove(&path_key(&p));
+                }
+            }
+        }
+        self.dirty_state.set(true);
+        self.refresh_structure();
+        self.dirty_doc.set(true);
+        self.dirty_style.set(true);
+        self.sync_outline_to_cursor();
+        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
+    }
+
+    /// Write an empty toggle at `depth` so that it starts on buffer line
+    /// `line`, leave the cursor in its title, and report the line it is on.
+    fn insert_toggle_line(&self, line: usize, depth: usize) -> usize {
+        let text = self.text();
+        let mut at = self
+            .buffer
+            .iter_at_line(line as i32)
+            .filter(|_| line < text.lines().count())
+            .unwrap_or_else(|| self.buffer.end_iter());
+        let offset = at.offset();
+        // What comes before includes anything folded away at this very spot:
+        // a closed toggle's contents are parked on a mark that stays ahead of
+        // whatever is inserted here.
+        let mut before = self.buffer.text(&self.buffer.start_iter(), &at, true).to_string();
+        for fold in self.folds.borrow().iter() {
+            if self.buffer.iter_at_mark(&fold.mark).offset() == offset {
+                before.push_str(&fold.text);
+            }
+        }
+        let after = self.buffer.text(&at, &self.buffer.end_iter(), true).to_string();
+        let (lead, trail) = docview::heading_padding(&before, &after);
+        let marker = docview::toggle_marker(depth);
+        self.buffer.insert(&mut at, &format!("{lead}{marker}{trail}"));
+        let title = self
+            .buffer
+            .iter_at_offset(offset + (lead.len() + marker.chars().count()) as i32);
+        self.buffer.place_cursor(&title);
+        title.line() as usize
+    }
+
+    /// Enter in a toggle's title, answered the way Notion answers it:
+    ///
+    /// - on an empty title, the toggle turns back into ordinary text;
+    /// - at the start of a title, an empty toggle opens above;
+    /// - in the middle of a title, the title splits in two;
+    /// - at the end, a new toggle follows -- nested inside when this one is
+    ///   open and holds something, directly below it otherwise.
+    ///
+    /// Returns false when the cursor is not in a title, leaving Enter to mean
+    /// a new line.
+    fn enter_in_toggle(&self) -> bool {
+        if self.buffer.has_selection() {
+            return false;
+        }
+        let text = self.text();
+        let kinds = docview::classify(&text);
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let line = cursor.line() as usize;
+        let Some(&docview::Line::Heading { depth, marker }) = kinds.get(line) else {
+            return false;
+        };
+        let raw = text.lines().nth(line).unwrap_or("");
+        let length = raw.chars().count();
+        let column = cursor.line_offset() as usize;
+        let unnamed = raw.chars().skip(marker).all(char::is_whitespace);
+
+        let Some((_, path)) = self.toggle_at_line(line) else { return false };
+        let full = parse::parse(&self.full_text());
+        let closed = self.collapsed_positions(&full);
+        let Some(position) = full.walk().iter().position(|(p, _)| *p == path) else {
+            return false;
+        };
+        let is_closed = self.dstate.borrow().collapsed.contains(&path_key(&path));
+        let holds_something = full.get(&path).map(Self::foldable).unwrap_or(false);
+
+        self.loading.set(true);
+        self.buffer.begin_user_action();
+        let change = if unnamed {
+            if let Some(mut from) = self.buffer.iter_at_line(line as i32) {
+                let mut to = from;
+                if !to.ends_line() {
+                    to.forward_to_line_end();
+                }
+                self.buffer.delete(&mut from, &mut to);
+            }
+            Change::Removed { at: position }
+        } else if column <= marker {
+            let added = self.insert_toggle_line(line, depth);
+            // The cursor stays with the title it was in, now two lines down.
+            if let Some(mut back) = self.buffer.iter_at_line(added as i32 + 2) {
+                back.forward_chars(marker as i32);
+                self.buffer.place_cursor(&back);
+            }
+            Change::Added { line: added }
+        } else if column < length {
+            // The space the title was cut at belongs to neither half.
+            let mut from = cursor;
+            while from.line_offset() as usize > marker {
+                let mut back = from;
+                back.backward_char();
+                if back.char() != ' ' {
+                    break;
+                }
+                from = back;
+            }
+            let mut at = cursor;
+            while !at.ends_line() && at.char() == ' ' {
+                at.forward_char();
+            }
+            self.buffer.delete(&mut from, &mut at);
+            self.buffer
+                .insert(&mut at, &format!("\n\n{}", docview::toggle_marker(depth)));
+            self.buffer.place_cursor(&at);
+            Change::Split { at: position }
+        } else {
+            let inside = !is_closed && holds_something && depth < docview::DEEPEST;
+            let added = if inside {
+                self.insert_toggle_line(docview::first_child_line(&text, line), depth + 1)
+            } else {
+                self.insert_toggle_line(docview::after_section(&text, line), depth)
+            };
+            Change::Added { line: added }
+        };
+        self.buffer.end_user_action();
+        self.loading.set(false);
+        self.settle_toggle_edit(closed, change);
+        true
+    }
+
+    /// Backspace at the very start of a title turns the toggle back into
+    /// ordinary text, as it does in Notion. The words stay; only the toggle
+    /// goes, and what was in it joins the section above.
+    fn backspace_in_toggle(&self) -> bool {
+        if self.buffer.has_selection() {
+            return false;
+        }
+        let text = self.text();
+        let kinds = docview::classify(&text);
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let line = cursor.line() as usize;
+        let Some(&docview::Line::Heading { marker, .. }) = kinds.get(line) else {
+            return false;
+        };
+        if cursor.line_offset() as usize > marker {
+            return false;
+        }
+        let Some((_, path)) = self.toggle_at_line(line) else { return false };
+        let full = parse::parse(&self.full_text());
+        let closed = self.collapsed_positions(&full);
+        let Some(position) = full.walk().iter().position(|(p, _)| *p == path) else {
+            return false;
+        };
+        let Some(mut from) = self.buffer.iter_at_line(line as i32) else { return false };
+        let mut to = from;
+        to.forward_chars(marker as i32);
+
+        self.loading.set(true);
+        self.buffer.begin_user_action();
+        self.buffer.delete(&mut from, &mut to);
+        self.buffer.place_cursor(&from);
+        self.buffer.end_user_action();
+        self.loading.set(false);
+        self.settle_toggle_edit(closed, Change::Removed { at: position });
+        true
+    }
+
+    /// Turn the line the cursor is on into a toggle, nested in the section it
+    /// was text of -- which is where Notion puts it.
+    ///
+    /// With `typed` this is the space that completes `> ` at the start of a
+    /// line, and applies only there. Without it, it is Ctrl+Shift+7 and
+    /// applies to any line of text.
+    fn line_to_toggle(&self, typed: bool) -> bool {
+        if self.buffer.has_selection() {
+            return false;
+        }
+        let text = self.text();
+        let kinds = docview::classify(&text);
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let line = cursor.line() as usize;
+        let raw = text.lines().nth(line).unwrap_or("");
+        let depth = match kinds.get(line) {
+            Some(&docview::Line::Body { depth, .. }) => depth,
+            _ => return false,
+        };
+        if typed && !(raw.starts_with('>') && cursor.line_offset() == 1) {
+            return false;
+        }
+        // Text above the first heading belongs to no section, so there is
+        // nothing to nest in and the toggle starts at the top level.
+        let nested = kinds[..line].iter().any(|k| matches!(k, docview::Line::Heading { .. }));
+        let depth = if nested { (depth + 1).min(docview::DEEPEST) } else { 0 };
+
+        let full = parse::parse(&self.full_text());
+        let closed = self.collapsed_positions(&full);
+        let Some(mut start) = self.buffer.iter_at_line(line as i32) else { return false };
+        let crowded = line > 0
+            && !text.lines().nth(line - 1).map(|l| l.trim().is_empty()).unwrap_or(true);
+
+        self.loading.set(true);
+        self.buffer.begin_user_action();
+        if typed {
+            let mut quote = start;
+            quote.forward_char();
+            self.buffer.delete(&mut start, &mut quote);
+        }
+        let marker = docview::toggle_marker(depth);
+        let lead = if crowded { "\n" } else { "" };
+        self.buffer.insert(&mut start, &format!("{lead}{marker}"));
+        let added = start.line() as usize;
+        if typed {
+            self.buffer.place_cursor(&start);
+        } else {
+            let mut end = start;
+            if !end.ends_line() {
+                end.forward_to_line_end();
+            }
+            self.buffer.place_cursor(&end);
+        }
+        self.buffer.end_user_action();
+        self.loading.set(false);
+        self.settle_toggle_edit(closed, Change::Added { line: added });
+        true
+    }
+
+    /// Ctrl+Enter: open or close the toggle the cursor is in.
+    fn toggle_at_cursor(&self) {
+        if self.dirty_doc.get() {
+            self.refresh_structure();
+        }
+        let line = self.cursor_line() as usize;
+        let Some((heading, path)) = self.toggle_at_line(line) else { return };
+        // Closing from inside the text would fold the cursor away with it.
+        if heading != line {
+            if let Some(mut title) = self.buffer.iter_at_line(heading as i32) {
+                if !title.ends_line() {
+                    title.forward_to_line_end();
+                }
+                self.buffer.place_cursor(&title);
+            }
+        }
+        self.toggle_fold(&path);
+        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
+    }
+
+    /// Ctrl+Alt+T: open every toggle if any is closed, otherwise close them all.
+    fn toggle_all(&self) {
+        if self.dirty_doc.get() {
+            self.refresh_structure();
+        }
+        let opening = !self.dstate.borrow().collapsed.is_empty();
+        if opening {
+            self.dstate.borrow_mut().collapsed.clear();
+        } else {
+            // The cursor goes to the title of its outermost toggle, which is
+            // the only part of it still showing once everything is closed.
+            if let Some((_, path)) = self.toggle_at_line(self.cursor_line() as usize) {
+                if let Some(mut title) = self
+                    .buffer_line_for(&path[..1])
+                    .and_then(|l| self.buffer.iter_at_line(l as i32))
+                {
+                    if !title.ends_line() {
+                        title.forward_to_line_end();
+                    }
+                    self.buffer.place_cursor(&title);
+                }
+            }
+            let all: Vec<String> = self
+                .doc
+                .borrow()
+                .walk()
+                .iter()
+                .filter(|(_, n)| Self::foldable(n))
+                .map(|(p, _)| path_key(p))
+                .collect();
+            self.dstate.borrow_mut().collapsed.extend(all);
+        }
+        self.dirty_state.set(true);
+        self.apply_folds();
+        self.loading.set(true);
+        self.apply_expansion();
+        self.loading.set(false);
+        self.queue_gutter();
+        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
     }
 
     // ---- notes ------------------------------------------------------------
@@ -1860,18 +2281,16 @@ impl App {
         self.queue_gutter();
     }
 
-    /// Drop fold state that no longer names a foldable section.
+    /// Drop fold state that no longer names a section.
     ///
-    /// Keys outlast the structure they described: edit a document until a
-    /// section loses its children and its stored "collapsed" would hide its
-    /// text for good, since there is no longer a triangle to reopen it.
+    /// An empty toggle may be closed like any other: every heading carries a
+    /// triangle now, so nothing can be closed with no way to reopen it. Only
+    /// keys whose section has gone are dropped.
     fn prune_collapsed(&self) {
         let doc = self.doc.borrow();
         let before = self.dstate.borrow().collapsed.len();
         self.dstate.borrow_mut().collapsed.retain(|k| {
-            parse_path_key(k)
-                .and_then(|p| doc.get(&p).map(Self::foldable))
-                .unwrap_or(false)
+            parse_path_key(k).map(|p| doc.get(&p).is_some()).unwrap_or(false)
         });
         if self.dstate.borrow().collapsed.len() != before {
             self.dirty_state.set(true);
@@ -1950,6 +2369,12 @@ impl App {
             }
         }
         self.apply_expansion();
+        // A rebuilt list has nothing selected. Put the highlight back on the
+        // section it was on, or it goes out every time the text is re-read.
+        let row = self.selected.borrow().as_ref().and_then(|p| self.find_row(p));
+        if let Some(row) = row {
+            self.selection.set_selected(row);
+        }
         self.loading.set(false);
     }
 
@@ -2008,22 +2433,13 @@ impl App {
 
     /// Follow the cursor: highlight whichever section it is sitting in.
     fn sync_outline_to_cursor(&self) {
-        let text = self.text();
-        let cursor_line = self
-            .buffer
-            .iter_at_mark(&self.buffer.get_insert())
-            .line() as usize;
-        let lines = docview::heading_lines(&text);
-        let idx = match lines.iter().rposition(|&l| l <= cursor_line) {
-            Some(i) => i,
-            None => return,
-        };
-        let Some(path) = self.path_at_index(idx) else { return };
-        if self.selected.borrow().as_deref() == Some(path.as_slice()) {
-            return;
-        }
-        *self.selected.borrow_mut() = Some(path.clone());
-        if let Some(row) = self.find_row(&path) {
+        let Some((_, path)) = self.toggle_at_line(self.cursor_line() as usize) else { return };
+        // Compared against the row actually highlighted, not the path last
+        // remembered: rebuilding the outline drops its selection, and the
+        // cursor is still in the same section afterwards.
+        let row = self.find_row(&path);
+        *self.selected.borrow_mut() = Some(path);
+        if let Some(row) = row.filter(|&r| self.selection.selected() != r) {
             self.loading.set(true);
             self.selection.set_selected(row);
             self.loading.set(false);
@@ -2038,7 +2454,9 @@ impl App {
             iter.forward_to_line_end();
         }
         self.buffer.place_cursor(&iter);
-        self.view.scroll_to_iter(&mut iter.clone(), 0.0, true, 0.0, 0.3);
+        // Only as far as it takes to show the line: restructuring a section
+        // already on screen should not move the page under the reader.
+        self.view.scroll_to_iter(&mut iter.clone(), 0.1, false, 0.0, 0.0);
         self.focus_document();
     }
 
@@ -2141,6 +2559,12 @@ impl App {
     /// to the outline, which is right when the command came from there and
     /// wrong when it came from the text.
     fn apply_cmd_in_document(self: &Rc<Self>, cmd: Cmd) {
+        // The section the cursor is in right now, not the one the outline last
+        // caught up with: straight after Enter makes a toggle, Tab has to nest
+        // that toggle and not the one above it.
+        if let Some((_, here)) = self.toggle_at_line(self.cursor_line() as usize) {
+            *self.selected.borrow_mut() = Some(here);
+        }
         self.apply_cmd(cmd);
         let landed = self.selected.borrow().clone();
         if let Some(p) = landed {
@@ -2161,7 +2585,18 @@ impl App {
         // Restructuring rewrites the whole buffer from the full document.
         self.unfold_all();
         let mut doc = parse::parse(&self.text());
-        let Some(out) = edit::apply(&mut doc, at.as_deref(), cmd) else { return };
+        // Closed toggles are remembered by path, and a command renumbers the
+        // paths. Each section carries its own state through instead.
+        for key in self.dstate.borrow().collapsed.iter() {
+            if let Some(node) = parse_path_key(key).and_then(|p| doc.get_mut(&p)) {
+                node.folded = true;
+            }
+        }
+        let Some(out) = edit::apply(&mut doc, at.as_deref(), cmd) else {
+            // Nothing happened, but the buffer was unfolded to find that out.
+            self.apply_folds();
+            return;
+        };
         if let Some(node) = out.lifted {
             *self.clipboard.borrow_mut() = Some(node);
         }
@@ -2170,6 +2605,20 @@ impl App {
             Some(p) => p,
             None => doc.push_root(crate::model::Node::new("")),
         };
+        // Whatever the selection landed in opens, as it does in Notion when a
+        // block is nested into a closed toggle: it must not vanish from view.
+        for depth in 1..select.len() {
+            if let Some(node) = doc.get_mut(&select[..depth]) {
+                node.folded = false;
+            }
+        }
+        self.dstate.borrow_mut().collapsed = doc
+            .walk()
+            .iter()
+            .filter(|(_, n)| n.folded)
+            .map(|(p, _)| path_key(p))
+            .collect();
+        self.dirty_state.set(true);
         self.set_text(&parse::serialize(&doc));
         *self.doc.borrow_mut() = doc;
         self.rebuild_tree();

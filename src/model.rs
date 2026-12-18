@@ -12,11 +12,16 @@ pub struct Node {
     /// Free text, shown in the body pane. No trailing blank lines.
     pub body: String,
     pub children: Vec<Node>,
+    /// Whether the section is closed in the view. Never written to the file
+    /// and never read from it: it rides along only while a structural command
+    /// runs, so each section keeps its own open or closed state however the
+    /// command renumbers the paths around it.
+    pub folded: bool,
 }
 
 impl Node {
     pub fn new(title: impl Into<String>) -> Self {
-        Node { title: title.into(), body: String::new(), children: Vec::new() }
+        Node { title: title.into(), body: String::new(), children: Vec::new(), folded: false }
     }
 }
 

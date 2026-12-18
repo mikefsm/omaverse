@@ -126,10 +126,36 @@ chooser, the whole book as one continuous document with headings styled by
 depth, an outline pane that navigates and folds it, keyboard restructuring,
 delete with confirmation, autosave, atomic writes.
 
-Every section with anything underneath it carries a disclosure triangle in the
-margin beside its heading, and folding one hides its contents in place. Nothing
-is lost: the lifted text is parked with a mark and spliced back whenever the file
-is read or saved. The outline pane folds the same sections with the same state.
+Every section is a toggle, in the manner of a Notion toggle list. Each heading
+carries a disclosure triangle just left of its title -- fainter when the toggle
+is empty -- and closing one hides its contents in place. Nothing is lost: the
+lifted text is parked with a mark and spliced back whenever the file is read or
+saved. The outline pane folds the same sections with the same state.
+
+### Toggles
+
+The document answers to the keys a Notion toggle list does:
+
+| Key | In a title |
+| --- | --- |
+| `Enter` at the end | A new toggle: nested inside when this one is open and holds something, directly below it when it is closed or empty |
+| `Enter` in the middle | Splits the title in two |
+| `Enter` at the start | An empty toggle opens above |
+| `Enter` on an empty title | The toggle turns back into ordinary text |
+| `Backspace` at the start | The toggle turns back into ordinary text, keeping its words |
+| `Tab` / `Shift+Tab` | Nest it in the toggle above / lift it out a level |
+| `Ctrl+Enter` | Open or close the toggle |
+| `Ctrl+Alt+T` | Open every toggle, or close them all |
+
+In the text, `> ` at the start of a line turns that line into a toggle, and so
+does `Ctrl+Shift+7` from anywhere on it. Clicking a triangle opens or closes its
+toggle.
+
+Two things differ from Notion, both because the file is plain Markdown with
+headings for structure. Nesting stops at six levels, which is as far as `######`
+goes. And text under a heading belongs to that heading, so a toggle nested with
+`Enter` lands after its parent's own text rather than before it, and a line
+turned back into text joins the section above.
 
 Bold, italic and inline code render as you write: `**bold**`, `*italic*`,
 `_italic_` and `` `code` ``. The markers stay visible on the line the cursor is
@@ -164,8 +190,9 @@ internal clipboard, so cutting a section never clobbers what you copied.
 
 `Ctrl+M` is the common case of "this actually belongs with the one above": it
 drops the heading and its text joins the section above, adopting its children.
-`Ctrl+Enter` in the document is the inverse: it splits at the cursor, which is
-also how you impose structure on a book you have just pasted in whole. Moving *text* rather than sections needs nothing
+`Ctrl+Shift+Enter` in the document is the inverse: it splits at the cursor.
+To impose structure on a book you have just pasted in whole, type `> ` at the
+start of the line that should become a title. Moving *text* rather than sections needs nothing
 special — it is one continuous buffer, so ordinary select, cut and paste work
 across section boundaries.
 
@@ -235,7 +262,7 @@ phrase, leaving the text as it was.
 
 ### Folding
 
-The triangles are drawn in the text view's own left gutter rather than written
+The triangles are painted on a layer over the text view rather than written
 into the text, because a marker character in the buffer would end up in the file.
 
 GtkTextView has no real folding either. An `invisible` tag hides the glyphs but

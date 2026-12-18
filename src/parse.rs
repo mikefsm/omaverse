@@ -410,7 +410,7 @@ Placeholder closing sentence.
     fn a_blank_line_follows_every_heading() {
         // Without it Markdown reads the next line as part of the heading.
         let mut d = Document::default();
-        d.push_root(Node { title: "T".into(), body: "b".into(), children: vec![] });
+        d.push_root(Node { title: "T".into(), body: "b".into(), children: vec![], folded: false });
         assert_eq!(serialize(&d), "# T\n\nb\n");
     }
 

@@ -507,6 +507,54 @@ pub fn section_range(text: &str, heading_line: usize) -> (usize, usize) {
     (heading_line, end)
 }
 
+/// The `#` marker that opens a toggle at `depth`, with its trailing space.
+/// Six hashes is as deep as Markdown goes, so anything deeper shares them.
+pub fn toggle_marker(depth: usize) -> String {
+    format!("{} ", "#".repeat((depth + 1).min(6)))
+}
+
+/// The deepest a toggle can sit: `######`.
+pub const DEEPEST: usize = 5;
+
+/// The line a new toggle goes on to land directly *after* the section that
+/// starts at `heading_line`: past everything nested in it, but never past the
+/// notes at the foot of the file, which belong to no section.
+pub fn after_section(text: &str, heading_line: usize) -> usize {
+    let lines = classify(text);
+    let (_, end) = section_range(text, heading_line);
+    (heading_line + 1..end.min(lines.len()))
+        .find(|&i| lines[i] == Line::NoteDef)
+        .unwrap_or(end)
+}
+
+/// The line a new toggle goes on to become the *first child* of the section
+/// that starts at `heading_line`. Headings carry the structure, so text under
+/// a heading is that section's own; a child therefore goes after that text and
+/// before the first toggle already nested there.
+pub fn first_child_line(text: &str, heading_line: usize) -> usize {
+    let lines = classify(text);
+    let end = after_section(text, heading_line);
+    (heading_line + 1..end.min(lines.len()))
+        .find(|&i| matches!(lines[i], Line::Heading { .. }))
+        .unwrap_or(end)
+}
+
+/// What separates a new heading from the text before it and the text after
+/// it, so the file keeps a blank line either side of every heading whatever it
+/// is dropped between. `before` is everything ahead of the insertion point and
+/// `after` everything behind it.
+pub fn heading_padding(before: &str, after: &str) -> (&'static str, &'static str) {
+    let lead = if before.is_empty() || before.ends_with("\n\n") {
+        ""
+    } else if before.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let trail = if after.is_empty() || after.starts_with('\n') { "\n" } else { "\n\n" };
+    (lead, trail)
+}
+
 /// Buffer line numbers of every heading, in document order. Index N here is
 /// node N in a depth-first walk of the parsed document, so the outline tree and
 /// the text stay addressable by the same number.
@@ -782,6 +830,46 @@ Placeholder sentence for the second part.
         let found = emphasis(line);
         assert_eq!(found[0].kind, Emphasis::Strong);
         assert_eq!(found[1].kind, Emphasis::Em);
+    }
+
+    #[test]
+    fn a_toggle_marker_stops_at_six_hashes() {
+        assert_eq!(toggle_marker(0), "# ");
+        assert_eq!(toggle_marker(2), "### ");
+        assert_eq!(toggle_marker(5), "###### ");
+        assert_eq!(toggle_marker(9), "###### ", "Markdown has no seventh level");
+    }
+
+    #[test]
+    fn a_sibling_goes_after_everything_nested_in_the_section() {
+        // "The Creation of Everything" holds every line down to the next root.
+        assert_eq!(after_section(DOC, 4), 18);
+        assert_eq!(after_section(DOC, 8), 12, "Part One ends where Part Two begins");
+    }
+
+    #[test]
+    fn a_sibling_of_the_last_section_stays_above_the_notes() {
+        let text = "# a\n\nbody\n\n[^n1]: a note\n";
+        assert_eq!(after_section(text, 0), 4, "the notes belong to no section");
+        assert_eq!(first_child_line(text, 0), 4);
+    }
+
+    #[test]
+    fn a_first_child_goes_after_the_sections_own_text() {
+        // "Part Two" has a sentence of its own, then "Day One" nested in it.
+        assert_eq!(first_child_line(DOC, 12), 16, "before Day One, after the sentence");
+        // "Part One" has text and nothing nested: the child follows the text.
+        assert_eq!(first_child_line(DOC, 8), 12);
+        // A section holding only toggles takes the child straight under its title.
+        assert_eq!(first_child_line(DOC, 4), 6);
+    }
+
+    #[test]
+    fn a_new_heading_always_gets_a_blank_line_either_side() {
+        assert_eq!(heading_padding("", "# next\n"), ("", "\n\n"), "top of the file");
+        assert_eq!(heading_padding("# a\n\n", "# b\n"), ("", "\n\n"));
+        assert_eq!(heading_padding("# a\n", "\n# b\n"), ("\n", "\n"));
+        assert_eq!(heading_padding("# a\n\nbody", ""), ("\n\n", "\n"), "end of the file");
     }
 
 }
