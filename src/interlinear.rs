@@ -64,6 +64,19 @@ pub struct Word {
     /// Your own remark on this word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The verse the word stands in, as `18:1`, when the sheet was filled in
+    /// from a text that knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verse: Option<String>,
+    /// What a lexicon and a grammar say about the word, kept out of sight.
+    /// The rows above are for working a word out; these are for looking it up
+    /// once that has been tried, and they are never shown unasked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_gloss: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_lemma: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_parse: Option<String>,
     /// Anything else this sheet has chosen to record: discourse function,
     /// textual variants, whatever the passage asks for. Written out beside the
     /// four standard fields and read back the same way.
@@ -83,7 +96,21 @@ impl Word {
             lemma: None,
             parse: None,
             note: None,
+            verse: None,
+            key_gloss: None,
+            key_lemma: None,
+            key_parse: None,
             extra: BTreeMap::new(),
+        }
+    }
+
+    /// The looked-up answer for a field, where the sheet has one.
+    pub fn key(&self, name: &str) -> Option<&str> {
+        match name {
+            "gloss" => self.key_gloss.as_deref(),
+            "lemma" => self.key_lemma.as_deref(),
+            "parse" => self.key_parse.as_deref(),
+            _ => None,
         }
     }
 
@@ -129,6 +156,9 @@ pub struct Interlinear {
     /// Which fields to show beneath each word, in order.
     #[serde(default = "default_rows")]
     pub rows: Vec<String>,
+    /// Whose text the words were filled in from, when they were not pasted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_from: Option<String>,
     /// The next id to hand out, when it cannot be worked out from the words
     /// present. Only written once a word has been removed, since until then
     /// the highest id in the file says the same thing.
@@ -144,6 +174,7 @@ impl Interlinear {
             reference: reference.into(),
             language,
             rows: default_rows(),
+            text_from: None,
             next_id: None,
             words: Vec::new(),
         }

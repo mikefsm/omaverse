@@ -31,12 +31,75 @@ pub struct Passage {
     /// What the passage is called, when it has a name of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The series the sermon on these verses belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
+    /// Whatever the sermon should be findable by later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Each time the sermon was, or is to be, preached. A sermon is preached
+    /// more than once and in more than one place, so this is a list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preached: Vec<Preached>,
+}
+
+/// One preaching of a sermon: when, and where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preached {
+    /// The day, as `2026-12-20`, so that dates sort as they are written.
+    pub date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+}
+
+/// Read a date as someone would type it, and give it back as `2026-12-20`.
+/// `12/20/2026` is taken too, month first. Anything that is not a real day of
+/// a real month is refused, since a calendar is going to be built on these.
+pub fn read_date(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    let numbers: Vec<u32> = typed
+        .split(['-', '/', '.'])
+        .map(|n| n.trim().parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let (year, month, day) = match numbers.as_slice() {
+        [y, m, d] if typed.contains('-') && *y >= 1000 => (*y, *m, *d),
+        [m, d, y] if *y >= 1000 => (*y, *m, *d),
+        _ => return None,
+    };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (day >= 1 && day <= days).then(|| format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Split `creation, sabbath; rest` into tags, dropping blanks and repeats.
+pub fn read_tags(typed: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in typed.split([',', ';']) {
+        let tag = tag.trim();
+        if !tag.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            tags.push(tag.to_string());
+        }
+    }
+    tags
 }
 
 impl Passage {
     pub fn new(reference: impl Into<String>, title: Option<String>) -> Passage {
         let title = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-        Passage { kind: passage_kind(), reference: reference.into(), title }
+        Passage {
+            kind: passage_kind(),
+            reference: reference.into(),
+            title,
+            series: None,
+            tags: Vec::new(),
+            preached: Vec::new(),
+        }
     }
 
     pub fn parse(text: &str) -> Result<Passage, toml::de::Error> {
@@ -51,6 +114,48 @@ impl Passage {
     pub fn load(dir: &Path) -> Option<Passage> {
         let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
         Passage::parse(&text).ok()
+    }
+
+    /// Write the passage back to its folder.
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        crate::atomic_write(&dir.join(MANIFEST), self.to_toml().as_bytes())
+    }
+
+    /// Set what is known about the sermon, tidied: blanks dropped, and the
+    /// preachings put in the order they happened.
+    pub fn set_details(&mut self, series: &str, tags: Vec<String>, mut preached: Vec<Preached>) {
+        self.series = Some(series.trim().to_string()).filter(|s| !s.is_empty());
+        self.tags = tags;
+        for p in &mut preached {
+            p.place = p.place.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        preached.sort_by(|a, b| a.date.cmp(&b.date));
+        preached.dedup();
+        self.preached = preached;
+    }
+
+    /// The sermon's details in a line, for a tooltip or a search result.
+    /// Empty when nothing has been recorded.
+    pub fn details(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(series) = &self.series {
+            parts.push(format!("Series: {series}"));
+        }
+        if !self.preached.is_empty() {
+            let times: Vec<String> = self
+                .preached
+                .iter()
+                .map(|p| match &p.place {
+                    Some(place) => format!("{} at {place}", p.date),
+                    None => p.date.clone(),
+                })
+                .collect();
+            parts.push(format!("Preached {}", times.join(", ")));
+        }
+        if !self.tags.is_empty() {
+            parts.push(format!("Tags: {}", self.tags.join(", ")));
+        }
+        parts.join(" · ")
     }
 
     /// How the passage reads in a list inside its own book: the verses, then
@@ -198,4 +303,45 @@ mod tests {
         assert!(Passage::load(&dir.join("Genesis")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn a_sermons_details_are_kept_with_its_passage() {
+        let mut p = Passage::new("Genesis 1:1-2:3", None);
+        assert_eq!(p.details(), "", "nothing recorded says nothing");
+        assert!(!p.to_toml().contains("tags"), "and writes nothing");
+        p.set_details(
+            "  In the Beginning ",
+            read_tags("creation, Sabbath; creation, "),
+            vec![
+                Preached { date: "2027-01-10".into(), place: Some("  ".into()) },
+                Preached { date: "2026-12-20".into(), place: Some("Grace Church".into()) },
+            ],
+        );
+        assert_eq!(p.series.as_deref(), Some("In the Beginning"));
+        assert_eq!(p.tags, ["creation", "Sabbath"]);
+        assert_eq!(p.preached[0].date, "2026-12-20", "in the order they happened");
+        assert_eq!(p.preached[1].place, None, "a blank place is no place");
+        assert_eq!(
+            p.details(),
+            "Series: In the Beginning · Preached 2026-12-20 at Grace Church, 2027-01-10 · Tags: creation, Sabbath"
+        );
+        assert_eq!(Passage::parse(&p.to_toml()).unwrap(), p);
+    }
+
+    #[test]
+    fn a_passage_written_before_there_were_details_still_reads() {
+        let p = Passage::parse("kind = \"passage\"\nreference = \"Jude 3-4\"\n").unwrap();
+        assert!(p.preached.is_empty() && p.tags.is_empty() && p.series.is_none());
+    }
+
+    #[test]
+    fn dates_are_read_as_typed_and_kept_one_way() {
+        assert_eq!(read_date("2026-12-20").as_deref(), Some("2026-12-20"));
+        assert_eq!(read_date(" 2026-1-4 ").as_deref(), Some("2026-01-04"));
+        assert_eq!(read_date("12/20/2026").as_deref(), Some("2026-12-20"));
+        assert_eq!(read_date("2/29/2028").as_deref(), Some("2028-02-29"));
+        for bad in ["", "soon", "2026-13-01", "2026-02-30", "2/29/2027", "12/20", "20-12-2026"] {
+            assert_eq!(read_date(bad), None, "{bad}");
+        }
+    }
+
 }

@@ -10,6 +10,7 @@ mod model;
 mod nodeobj;
 mod parse;
 mod passage;
+mod source;
 mod pdfout;
 mod reference;
 mod spell;

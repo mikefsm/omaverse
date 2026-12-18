@@ -19,6 +19,7 @@ use crate::model::{parse_path_key, path_key, Document, NodePath, Note, NoteKind}
 use crate::nodeobj::NodeObject;
 use crate::parse;
 use crate::passage::{self, Passage, Piece};
+use crate::source;
 use crate::state::{self, DocState};
 use crate::theme;
 
@@ -47,6 +48,8 @@ const CSS: &str = "
 .oma-word { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 19pt; }
 .oma-annot { font-size: 9.5pt; opacity: 0.8; }
 .oma-annot-empty { opacity: 0.25; }
+.oma-key { font-size: 10.5pt; opacity: 0.75; font-style: italic; }
+.oma-verse { font-size: 8pt; opacity: 0.5; min-height: 12px; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }
 .oma-passage { font-weight: 600; }
@@ -526,6 +529,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         // A passage has a menu of its own: it is a folder of documents, not
         // a document, and what can be done to it is not the same.
         let passage_menu = gio::Menu::new();
+        passage_menu.append(Some("Sermon details…"), Some("win.details-passage"));
         passage_menu.append(Some("Move to Trash…"), Some("win.trash-passage"));
         let passage_popover = gtk::PopoverMenu::from_model(Some(&passage_menu));
         passage_popover.set_parent(&libbox);
@@ -858,6 +862,19 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     add_path_action(&window, "passage-sermon", {
         let a = app.clone();
         move |dir| a.create_piece(&dir, Piece::Sermon)
+    });
+    add_path_action(&window, "passage-details", {
+        let a = app.clone();
+        move |dir| a.sermon_details(&dir)
+    });
+    add_action(&window, "details-passage", {
+        let a = app.clone();
+        move || {
+            let dir = a.menu_target.borrow().clone();
+            if let Some(dir) = dir {
+                a.sermon_details(&dir);
+            }
+        }
     });
     add_action(&window, "choose-library", {
         let a = app.clone();
@@ -3113,6 +3130,17 @@ impl App {
                 language.set_selected(1);
             }
         }
+        // An Old Testament passage with neither sheet yet starts with the
+        // Hebrew, which is the one that can be looked up.
+        if let Some((dir, passage)) = &home {
+            use crate::interlinear::Language::{Greek, Hebrew};
+            let none_yet = [Greek, Hebrew]
+                .iter()
+                .all(|l| !dir.join(Piece::Interlinear(*l).file_name()).exists());
+            if none_yet && source::lookup(&passage.reference, Hebrew).is_ok() {
+                language.set_selected(1);
+            }
+        }
         let language_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let language_label = gtk::Label::new(Some("Language"));
         language_label.set_halign(gtk::Align::Start);
@@ -3141,11 +3169,59 @@ impl App {
         column.set_size_request(420, -1);
         column.append(&reference);
         column.append(&language_row);
-        let hint = gtk::Label::new(Some("Paste the passage — it is split into words"));
+        let hint = gtk::Label::new(None);
         hint.add_css_class("dim-label");
         hint.set_halign(gtk::Align::Start);
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        hint.set_max_width_chars(48);
         column.append(&hint);
         column.append(&passage_box);
+
+        // Say, as the passage and language are chosen, whether the words can
+        // be looked up or have to be pasted, so Create holds no surprise.
+        let chosen_language = {
+            let language = language.clone();
+            move || {
+                crate::interlinear::Language::of(
+                    &language
+                        .selected_item()
+                        .and_then(|i| i.downcast::<gtk::StringObject>().ok())
+                        .map(|s| s.string().to_string())
+                        .unwrap_or_default(),
+                )
+            }
+        };
+        let say = {
+            let hint = hint.clone();
+            let reference = reference.clone();
+            let chosen_language = chosen_language.clone();
+            move || {
+                let said = match source::lookup(&reference.text(), chosen_language()) {
+                    Ok(found) if found.part.local().exists() => format!(
+                        "Leave this empty to fill in the words from the {}, or paste your own",
+                        found.part.describe()
+                    ),
+                    Ok(found) => format!(
+                        "Leave this empty to fill in the words from the {} — fetched once, {} MB — or paste your own{}",
+                        found.part.describe(),
+                        found.part.megabytes,
+                        found.part.asks()
+                    ),
+                    Err(why) => why.explain(),
+                };
+                hint.set_text(&said);
+            }
+        };
+        say();
+        {
+            let say = say.clone();
+            reference.connect_changed(move |_| say());
+        }
+        {
+            let say = say.clone();
+            language.connect_selected_notify(move |_| say());
+        }
 
         let dlg = adw::AlertDialog::new(Some("New interlinear"), None);
         if let Some((_, passage)) = &home {
@@ -3170,34 +3246,40 @@ impl App {
             if reference.is_empty() {
                 return;
             }
-            let language = crate::interlinear::Language::of(
-                &language.selected_item().and_then(|i| i.downcast::<gtk::StringObject>().ok())
-                    .map(|s| s.string().to_string())
-                    .unwrap_or_default(),
-            );
+            let language = chosen_language();
             let buffer = passage.buffer();
             let (start, end) = buffer.bounds();
             let text = buffer.text(&start, &end, false).to_string();
-            match &home {
-                Some((dir, _)) => {
-                    let path = dir.join(Piece::Interlinear(language).file_name());
-                    me.create_sheet_at(&path, &reference, language, &text);
+            let place = {
+                let me = me.clone();
+                let dir = home.as_ref().map(|(dir, _)| dir.clone());
+                move |sheet: Interlinear| match &dir {
+                    Some(dir) => {
+                        let path = dir.join(Piece::Interlinear(sheet.language).file_name());
+                        me.create_sheet_at(&path, sheet);
+                    }
+                    None => me.choose_sheet_path(sheet),
                 }
-                None => me.choose_sheet_path(reference, language, text),
+            };
+            // Nothing pasted, and the passage is one that can be looked up.
+            if text.trim().is_empty() {
+                if let Ok(found) = source::lookup(&reference, language) {
+                    me.sheet_from_source(found, reference, language, place);
+                    return;
+                }
             }
+            let mut sheet = Interlinear::new(reference, language);
+            sheet.append_text(&text);
+            place(sheet);
         });
         dlg.present(Some(&self.window));
     }
 
     /// Where the sheet goes. The same chooser as a new outline, so one habit
     /// covers both.
-    fn choose_sheet_path(
-        self: &Rc<Self>,
-        reference: String,
-        language: crate::interlinear::Language,
-        passage: String,
-    ) {
-        let safe: String = reference
+    fn choose_sheet_path(self: &Rc<Self>, sheet: Interlinear) {
+        let safe: String = sheet
+            .reference
             .chars()
             .map(|c| if std::path::is_separator(c) || c == ':' { '-' } else { c })
             .collect();
@@ -3219,18 +3301,102 @@ impl App {
         let me = self.clone();
         dialog.save(Some(&self.window), gio::Cancellable::NONE, move |res| {
             if let Some(path) = res.ok().and_then(|f| f.path()) {
-                me.create_sheet_at(&path, &reference, language, &passage);
+                me.create_sheet_at(&path, sheet.clone());
             }
         });
     }
 
-    fn create_sheet_at(
-        &self,
-        chosen: &Path,
-        reference: &str,
+    /// Build a sheet from the published text, fetching the part of it that
+    /// holds this passage if it has not been fetched before.
+    fn sheet_from_source(
+        self: &Rc<Self>,
+        found: source::Lookup,
+        reference: String,
         language: crate::interlinear::Language,
-        passage: &str,
+        place: impl Fn(Interlinear) + 'static,
     ) {
+        let local = found.part.local();
+        let part = found.part;
+        let build = {
+            let me = self.clone();
+            let local = local.clone();
+            move || {
+                let data = match std::fs::read_to_string(&local) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        eprintln!("omaverse: could not read {}: {e}", local.display());
+                        me.toasts.add_toast(adw::Toast::new("Could not read the text — paste the passage"));
+                        return;
+                    }
+                };
+                let sheet = found.sheet(&reference, language, &data);
+                if sheet.words.is_empty() {
+                    // A verse that is not there, most likely: say so, and
+                    // make nothing, since an empty sheet would look like one.
+                    me.toasts.add_toast(adw::Toast::new(&format!(
+                        "No words found for {reference} — check the verses, or paste the passage"
+                    )));
+                    return;
+                }
+                place(sheet);
+            }
+        };
+        if local.exists() {
+            build();
+            return;
+        }
+
+        let fetching = adw::Toast::new(&format!(
+            "Fetching the {} ({} MB) — this happens once",
+            part.describe(),
+            part.megabytes
+        ));
+        fetching.set_timeout(0);
+        self.toasts.add_toast(fetching.clone());
+        let failed = {
+            let me = self.clone();
+            let fetching = fetching.clone();
+            move |why: String| {
+                eprintln!("omaverse: could not fetch the {}: {why}", part.describe());
+                part.discard();
+                fetching.dismiss();
+                me.toasts.add_toast(adw::Toast::new(
+                    "Could not fetch the text — check the connection, or paste the passage",
+                ));
+            }
+        };
+        if let Some(dir) = local.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Everything is fetched to one side and only then made into the
+        // text, so a download that stops halfway is never mistaken for it.
+        let wanted = part.downloads();
+        let mut command: Vec<std::ffi::OsString> =
+            ["curl", "--fail", "--silent", "--location"].iter().map(Into::into).collect();
+        for (url, to) in &wanted {
+            command.push("--output".into());
+            command.push(to.clone().into_os_string());
+            command.push(url.into());
+        }
+        let command: Vec<&std::ffi::OsStr> = command.iter().map(|s| s.as_os_str()).collect();
+        let fetch = match gio::Subprocess::newv(&command, gio::SubprocessFlags::NONE) {
+            Ok(fetch) => fetch,
+            Err(e) => return failed(e.to_string()),
+        };
+        let running = fetch.clone();
+        fetch.wait_async(gio::Cancellable::NONE, move |done| {
+            if done.is_err() || !running.is_successful() {
+                return failed(format!("curl left with {}", running.exit_status()));
+            }
+            if let Err(e) = part.assemble() {
+                return failed(e.to_string());
+            }
+            fetching.dismiss();
+            build();
+        });
+    }
+
+    fn create_sheet_at(&self, chosen: &Path, sheet: Interlinear) {
         let text = chosen.to_string_lossy();
         let path = if text.ends_with(".toml") {
             chosen.to_path_buf()
@@ -3245,8 +3411,6 @@ impl App {
                 .set_subtitle(&format!("{} — opened the existing sheet", self.pretty(&path)));
             return;
         }
-        let mut sheet = Interlinear::new(reference, language);
-        sheet.append_text(passage);
         if let Err(e) = crate::atomic_write(&path, sheet.to_toml().as_bytes()) {
             eprintln!("omaverse: could not create {}: {e}", path.display());
             self.wtitle.set_subtitle(&format!("Could not create — {e}"));
@@ -3453,12 +3617,53 @@ impl App {
             let caption = gtk::Label::new(Some(&Self::field_caption(&field)));
             caption.add_css_class("oma-group");
             caption.set_halign(gtk::Align::Start);
-            column.append(&caption);
             let entry = gtk::Entry::builder()
                 .text(word.field(&field).unwrap_or(""))
                 .activates_default(true)
+                .hexpand(true)
                 .build();
-            column.append(&entry);
+            match word.key(&field) {
+                None => {
+                    column.append(&caption);
+                    column.append(&entry);
+                }
+                // The sheet knows the answer. It stays out of sight until
+                // asked for, one field of one word at a time. Its place is
+                // kept beside the caption all along, so showing it moves
+                // nothing: a popover that changes size is closed by some
+                // compositors.
+                Some(answer) => {
+                    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                    heading.append(&caption);
+                    let said = gtk::Label::new(Some(answer));
+                    said.add_css_class("oma-key");
+                    said.set_hexpand(true);
+                    said.set_xalign(1.0);
+                    said.set_ellipsize(pango::EllipsizeMode::End);
+                    said.set_opacity(0.0);
+                    heading.append(&said);
+                    column.append(&heading);
+
+                    let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                    line.append(&entry);
+                    let reveal = gtk::Button::builder()
+                        .icon_name("view-reveal-symbolic")
+                        .tooltip_text("Show the answer")
+                        .build();
+                    reveal.add_css_class("flat");
+                    line.append(&reveal);
+                    column.append(&line);
+
+                    let answer = answer.to_string();
+                    reveal.connect_clicked(move |_| {
+                        let hidden = said.opacity() == 0.0;
+                        said.set_opacity(if hidden { 1.0 } else { 0.0 });
+                        // A long parsing is cut short; pointing at it gives
+                        // the whole of it.
+                        said.set_tooltip_text(hidden.then_some(answer.as_str()));
+                    });
+                }
+            }
             entries.push((field, entry));
         }
 
@@ -3941,6 +4146,174 @@ impl App {
         self.wtitle.set_subtitle("");
         self.wtitle.remove_css_class("oma-error");
         self.window.set_title(Some("Omaverse"));
+    }
+
+    /// What is known about the sermon on a passage: its series, what to find
+    /// it by, and each time it was or will be preached.
+    fn sermon_details(self: &Rc<Self>, dir: &Path) {
+        let Some(found) = Passage::load(dir) else { return };
+
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.set_size_request(440, -1);
+        let caption = |text: &str| {
+            let label = gtk::Label::new(Some(text));
+            label.add_css_class("oma-group");
+            label.set_halign(gtk::Align::Start);
+            label.set_margin_top(6);
+            label
+        };
+
+        column.append(&caption("Series"));
+        let series = gtk::Entry::builder()
+            .text(found.series.as_deref().unwrap_or(""))
+            .placeholder_text("The series this sermon belongs to")
+            .build();
+        column.append(&series);
+
+        column.append(&caption("Tags"));
+        let tags = gtk::Entry::builder()
+            .text(found.tags.join(", "))
+            .placeholder_text("Separated by commas — creation, sabbath")
+            .build();
+        column.append(&tags);
+
+        column.append(&caption("Preached"));
+        let dlg = adw::AlertDialog::new(
+            Some("Sermon details"),
+            Some(&format!("For the sermon on {}.", found.reference)),
+        );
+        let times = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.append(&times);
+        let rows: Rc<RefCell<Vec<(gtk::Entry, gtk::Entry)>>> = Rc::new(RefCell::new(Vec::new()));
+
+        // Saving waits on every date being one a calendar could hold.
+        let check = {
+            let rows = rows.clone();
+            let dlg = dlg.clone();
+            move || {
+                let mut sound = true;
+                for (date, _) in rows.borrow().iter() {
+                    let typed = date.text();
+                    let bad = !typed.trim().is_empty() && passage::read_date(&typed).is_none();
+                    if bad {
+                        date.add_css_class("error");
+                        sound = false;
+                    } else {
+                        date.remove_css_class("error");
+                    }
+                }
+                dlg.set_response_enabled("save", sound);
+            }
+        };
+        let add_row = {
+            let rows = rows.clone();
+            let times = times.clone();
+            let check = check.clone();
+            move |when: &str, place: &str| {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let date = gtk::Entry::builder()
+                    .text(when)
+                    .placeholder_text("2026-12-20")
+                    .width_chars(11)
+                    .tooltip_text("The day, as 2026-12-20 or 12/20/2026")
+                    .build();
+                let at = gtk::Entry::builder()
+                    .text(place)
+                    .placeholder_text("Where")
+                    .hexpand(true)
+                    .build();
+                let remove = gtk::Button::from_icon_name("list-remove-symbolic");
+                remove.set_tooltip_text(Some("Remove this date"));
+                remove.add_css_class("flat");
+                line.append(&date);
+                line.append(&at);
+                line.append(&remove);
+                times.append(&line);
+                rows.borrow_mut().push((date.clone(), at));
+                {
+                    let check = check.clone();
+                    date.connect_changed(move |_| check());
+                }
+                let rows = rows.clone();
+                let times = times.clone();
+                let check = check.clone();
+                remove.connect_clicked(move |_| {
+                    rows.borrow_mut().retain(|(d, _)| d != &date);
+                    times.remove(&line);
+                    check();
+                });
+            }
+        };
+        for p in &found.preached {
+            add_row(&p.date, p.place.as_deref().unwrap_or(""));
+        }
+        let another = gtk::Button::with_label("Add a date");
+        another.set_halign(gtk::Align::Start);
+        another.add_css_class("flat");
+        column.append(&another);
+        {
+            let add_row = add_row.clone();
+            let rows = rows.clone();
+            another.connect_clicked(move |_| {
+                // Today, and wherever it was last preached: the likeliest
+                // answer to both, and each a keystroke to change.
+                let today = glib::DateTime::now_local()
+                    .ok()
+                    .and_then(|now| now.format("%Y-%m-%d").ok())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let place = rows
+                    .borrow()
+                    .last()
+                    .map(|(_, at)| at.text().to_string())
+                    .unwrap_or_default();
+                add_row(&today, &place);
+            });
+        }
+
+        // The list of dates grows, so it scrolls instead of the dialog.
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(420)
+            .child(&column)
+            .build();
+        dlg.set_extra_child(Some(&scroller));
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("save", "Save");
+        dlg.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("save"));
+        dlg.set_close_response("cancel");
+
+        let me = self.clone();
+        let dir = dir.to_path_buf();
+        dlg.connect_response(None, move |_, answer| {
+            if answer != "save" {
+                return;
+            }
+            // Read afresh, so a name changed meanwhile is not written over.
+            let Some(mut current) = Passage::load(&dir) else { return };
+            let preached = rows
+                .borrow()
+                .iter()
+                .filter_map(|(date, at)| {
+                    Some(passage::Preached {
+                        date: passage::read_date(&date.text())?,
+                        place: Some(at.text().to_string()),
+                    })
+                })
+                .collect();
+            current.set_details(&series.text(), passage::read_tags(&tags.text()), preached);
+            match current.save(&dir) {
+                Ok(()) => me.refresh_library(),
+                Err(e) => {
+                    eprintln!("omaverse: could not save {}: {e}", dir.display());
+                    me.toasts
+                        .add_toast(adw::Toast::new(&format!("Could not save the details — {e}")));
+                }
+            }
+        });
+        dlg.present(Some(&self.window));
     }
 
     /// Ask before a whole passage goes: it takes every document in it.
@@ -4762,7 +5135,7 @@ impl App {
                         None => worked.passage.reference.clone(),
                     },
                 };
-                self.libbox.append(&passage_row(&label, &worked.dir));
+                self.libbox.append(&passage_row(&label, &worked.dir, &worked.passage.details()));
                 for e in &worked.entries {
                     paths.push(Some(e.path.clone()));
                     // By what it is, not by its own title: that is the
@@ -5060,7 +5433,7 @@ fn entry_row(title: &str, kind: Option<library::Kind>, nested: bool) -> gtk::Lis
 
 /// A passage in the Library: its verses, and a + for starting the next piece
 /// of work on it.
-fn passage_row(label: &str, dir: &Path) -> gtk::ListBoxRow {
+fn passage_row(label: &str, dir: &Path, details: &str) -> gtk::ListBoxRow {
     let name = gtk::Label::builder()
         .label(label)
         .xalign(0.0)
@@ -5069,7 +5442,12 @@ fn passage_row(label: &str, dir: &Path) -> gtk::ListBoxRow {
         .margin_start(12)
         .build();
     name.add_css_class("oma-passage");
-    name.set_tooltip_text(Some(label));
+    // Pointing at a passage says what is recorded about its sermon.
+    if details.is_empty() {
+        name.set_tooltip_text(Some(label));
+    } else {
+        name.set_tooltip_text(Some(&format!("{label}\n{details}")));
+    }
 
     let target = dir.to_string_lossy().to_string().to_variant();
     let menu = gio::Menu::new();
@@ -5082,6 +5460,11 @@ fn passage_row(label: &str, dir: &Path) -> gtk::ListBoxRow {
         item.set_action_and_target_value(Some(action), Some(&target));
         menu.append_item(&item);
     }
+    let about = gio::Menu::new();
+    let item = gio::MenuItem::new(Some("Sermon details…"), None);
+    item.set_action_and_target_value(Some("win.passage-details"), Some(&target));
+    about.append_item(&item);
+    menu.append_section(None, &about);
     let add = gtk::MenuButton::builder()
         .icon_name("list-add-symbolic")
         .tooltip_text("Add to this passage")

@@ -409,6 +409,29 @@ pub fn search(root: &Path, query: &str) -> Vec<Hit> {
     }
     let mut out = Vec::new();
     for group in scan(root) {
+        // A sermon is found by what was recorded about it -- its series, a
+        // tag, where or when it was preached -- and opens at the sermon.
+        for worked in &group.passages {
+            let details = worked.passage.details();
+            if !details.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let sermon = crate::passage::Piece::Sermon.file_name();
+            let opens = worked
+                .entries
+                .iter()
+                .find(|e| e.path.file_name().is_some_and(|n| n.to_string_lossy() == sermon))
+                .or(worked.entries.first());
+            if let Some(entry) = opens {
+                out.push(Hit {
+                    path: entry.path.clone(),
+                    kind: entry.kind,
+                    title: worked.passage.reference.clone(),
+                    line: None,
+                    context: details,
+                });
+            }
+        }
         for (entry, _) in group.documents() {
             search_one(entry, &needle, &mut out);
         }
@@ -781,6 +804,34 @@ Mercy to you, and peace, and love.
         assert_eq!(groups[0].passages.len(), 1);
         assert_eq!(groups[0].passages[0].entries.len(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_sermon_is_found_by_its_series_its_tags_and_where_it_was_preached() {
+        let root = std::env::temp_dir().join(format!("oma-details-{}", std::process::id()));
+        let dir = root.join("Genesis").join("1.1-2.3");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut passage = Passage::new("Genesis 1:1-2:3", None);
+        passage.set_details(
+            "In the Beginning",
+            vec!["sabbath".into()],
+            vec![crate::passage::Preached {
+                date: "2026-12-20".into(),
+                place: Some("Grace Church".into()),
+            }],
+        );
+        std::fs::write(dir.join(crate::passage::MANIFEST), passage.to_toml()).unwrap();
+        std::fs::write(dir.join("Notes.md"), "---\ntitle: n\n---\nStudy.\n").unwrap();
+        std::fs::write(dir.join("Sermon.md"), "---\ntitle: s\n---\nOpening.\n").unwrap();
+
+        for term in ["in the beginning", "SABBATH", "grace church", "2026-12"] {
+            let hits = search(&root, term);
+            assert_eq!(hits.len(), 1, "{term}");
+            assert!(hits[0].path.ends_with("Sermon.md"), "{term} opens the sermon");
+            assert_eq!(hits[0].title, "Genesis 1:1-2:3");
+        }
+        assert!(search(&root, "easter").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

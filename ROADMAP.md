@@ -29,7 +29,7 @@ Genesis/
 A sermon's passage does not have to match a section of the outline. What ties
 them together is the verses each one covers.
 
-## 1. Books and passages — in progress
+## 1. Books and passages — done
 
 - A book is a folder with its outline in it; **New book** makes one.
 - **Work on this passage**, from a section of the outline, starts a passage
@@ -60,12 +60,25 @@ them together is the verses each one covers.
 
 ## 4. The preaching plan
 
+- Each passage already records its sermon's series, tags, and the dates and
+  places it was preached (**Sermon details…**); the plan is built on those.
 - For each book, the list of sermons: title, passage, date.
 - Each entry opens its passage and shows what exists for it so far.
 - A calendar across every book, looking six months to a year ahead, and back
   over what has already been preached.
 
 ## 5. Later
+
+- **A better Septuagint, when there is one.** Greek Old Testament sheets are
+  filled in from Rahlfs with the CATSS morphology, which is non-commercial and
+  has no punctuation. STEPBible has a tagged Greek Old Testament announced
+  under CC BY; when it is published it should take over.
+- **Daniel in Theodotion, and the A texts of Joshua and Judges**, which Rahlfs
+  prints beside the ones used.
+- **Seeding a diagram from syntax trees.** The Macula Hebrew and Greek data
+  (Clear Bible, CC BY 4.0) carries a syntax tree for every sentence.
+- **Show every answer at once**, for checking a finished sheet against the key.
+- **A sermon's own title**, separate from the passage's name.
 
 - **Feedback from Claude.** Send the manuscript with a standing set of
   instructions and read the answer beside it. Needs an API key.

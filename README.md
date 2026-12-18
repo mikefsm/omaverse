@@ -134,8 +134,12 @@ Right-click a passage and choose **Move to Trash…** to remove it. The whole
 folder goes, with everything made for those verses, after a dialog that lists
 what that is; it can be put back from the file manager.
 
-`passage.toml` is what makes a folder a passage, and all it says is which verses
-these are and what they are called. **Related** finds a passage's pieces from
+`passage.toml` is what makes a folder a passage. It says which verses these are
+and what they are called, and it is where what is known about the sermon is
+kept: its series, any tags, and each date and place it was or will be preached.
+**Sermon details…**, on a passage's + or its right-click menu, edits them; they
+show when the pointer rests on the passage, and the Library's search finds a
+sermon by any of them. **Related** finds a passage's pieces from
 any section of the outline that covers the same verses.
 
 What comes next is in `ROADMAP.md`.
@@ -261,6 +265,44 @@ A sheet opens into its own view — it is not prose and has no sections to fold.
 Each word is a column with its annotations beneath it, and Hebrew lays out right
 to left. Sheets are `.toml` beside the outlines, and the file extension is what
 says which is which.
+
+#### Filling a sheet from the text
+
+A new interlinear does not have to be pasted. Give it a passage and a language
+and leave the box empty, and the words are looked up:
+
+- **Hebrew Old Testament and Greek New Testament**, from the STEPBible data
+  published by Tyndale House, Cambridge (CC BY 4.0,
+  <https://STEPBible.github.io/STEPBible-Data>). The Greek follows the
+  Nestle-Aland text.
+- **The Septuagint**, for a Greek sheet on an Old Testament passage: Rahlfs'
+  1935 text with the morphology made by the CATSS project at the University of
+  Pennsylvania, as gathered and glossed in
+  <https://github.com/eliranwong/LXX-Rahlfs-1935> (CC BY-NC-SA 4.0). This one is
+  for study and not for commerce, and its terms ask everyone who takes a copy to
+  send CCAT a signed user declaration:
+  <http://ccat.sas.upenn.edu/gopher/text/religion/biblical/lxxmorph/0-user-declaration.txt>.
+  It has no punctuation, its glosses are dictionary glosses, not readings of the
+  word in its place, and where Rahlfs prints a book twice the form he leads with
+  is used (Joshua and Judges B, Daniel in the Old Greek).
+
+The part of the Bible a passage is in is fetched the first time it is asked for,
+with `curl`, and kept in `~/.local/share/omaverse/texts/`. None of it is shipped
+with Omaverse: the makers of the first ask that copies not be posted elsewhere,
+and the terms of the second forbid passing it on.
+
+A passage is asked for as an English Bible numbers it, whatever the text. The
+Septuagint numbers its verses, and in the Psalms and Jeremiah its chapters, its
+own way; Psalm 23 is found in its Psalm 22 and marked as 23. Each verse's first
+word carries its number.
+
+The data also says what each word is: its dictionary form, its parsing and a
+gloss. None of that is filled in. A sheet is where a passage is worked out, so
+the rows beneath each word start empty, and the answers are kept out of sight.
+In a word's editor each field that has an answer has an eye beside it; pressing
+it shows the answer for that field of that word, and pressing it again hides it.
+Parsing codes are spelled out — `qal wayyiqtol 3ms`, `verb aor act ptcp nom sg
+masc` — so there is no table to keep to hand.
 
 ### Theming
 

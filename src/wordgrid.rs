@@ -58,9 +58,37 @@ impl WordGrid {
         });
 
         let mut ids = Vec::new();
+        // A sheet filled in from a text knows its verses, and marks where
+        // each begins. The line is kept on every word so the words stay level.
+        let versed = sheet.words.iter().any(|w| w.verse.is_some());
+        let mut last: Option<&str> = None;
         for word in &sheet.words {
             let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
             column.set_halign(gtk::Align::Center);
+
+            if versed {
+                let verse = word.verse.as_deref();
+                let begins = verse.is_some() && verse != last;
+                // The chapter is given where it changes, and at the start.
+                let mark = match (begins, verse, last) {
+                    (true, Some(now), Some(before))
+                        if now.split(':').next() == before.split(':').next() =>
+                    {
+                        now.split(':').nth(1).unwrap_or(now)
+                    }
+                    (true, Some(now), _) => now,
+                    _ => "",
+                };
+                let number = gtk::Label::new(Some(mark));
+                number.add_css_class("oma-verse");
+                number.set_halign(gtk::Align::Start);
+                // The number sits where the verse begins: on the right in Hebrew.
+                number.set_direction(self.flow.direction());
+                column.append(&number);
+                if verse.is_some() {
+                    last = verse;
+                }
+            }
 
             let text = gtk::Label::new(Some(&word.text));
             text.add_css_class("oma-word");
