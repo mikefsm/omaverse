@@ -130,6 +130,10 @@ where, and the diagram made from it goes beside it, so an Old Testament passage
 can hold a Hebrew pair and a Greek pair. Notes and the sermon are ordinary
 Markdown, written like any outline.
 
+Right-click a passage and choose **Move to Trash…** to remove it. The whole
+folder goes, with everything made for those verses, after a dialog that lists
+what that is; it can be put back from the file manager.
+
 `passage.toml` is what makes a folder a passage, and all it says is which verses
 these are and what they are called. **Related** finds a passage's pieces from
 any section of the outline that covers the same verses.

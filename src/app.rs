@@ -96,6 +96,8 @@ pub struct App {
     buffer: gtk::TextBuffer,
     libbox: gtk::ListBox,
     lib_paths: RefCell<Vec<Option<PathBuf>>>,
+    /// Which rows of the sidebar are passages, and the folder each stands for.
+    lib_passages: RefCell<Vec<(i32, PathBuf)>>,
     recent: RefCell<Vec<PathBuf>>,
     /// Text lifted out of the buffer by folding, with a mark where it belongs.
     folds: RefCell<Vec<Fold>>,
@@ -424,6 +426,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         menu_target: RefCell::new(None),
         last_removal: RefCell::new(None),
         lib_paths: RefCell::new(Vec::new()),
+        lib_passages: RefCell::new(Vec::new()),
         recent: RefCell::new(wstate.recent.clone()),
         folds: RefCell::new(Vec::new()),
         clipboard: RefCell::new(None),
@@ -520,14 +523,36 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         popover.set_has_arrow(false);
         popover.set_halign(gtk::Align::Start);
 
+        // A passage has a menu of its own: it is a folder of documents, not
+        // a document, and what can be done to it is not the same.
+        let passage_menu = gio::Menu::new();
+        passage_menu.append(Some("Move to Trash…"), Some("win.trash-passage"));
+        let passage_popover = gtk::PopoverMenu::from_model(Some(&passage_menu));
+        passage_popover.set_parent(&libbox);
+        passage_popover.set_has_arrow(false);
+        passage_popover.set_halign(gtk::Align::Start);
+
         let right_click = gtk::GestureClick::new();
         right_click.set_button(gdk::BUTTON_SECONDARY);
         let box_for_menu = libbox.clone();
         right_click.connect_pressed(move |_, _, x, y| {
             let Some(row) = box_for_menu.row_at_y(y as i32) else { return };
+            let at = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+            let passage = a
+                .lib_passages
+                .borrow()
+                .iter()
+                .find(|(index, _)| *index == row.index())
+                .map(|(_, dir)| dir.clone());
+            if let Some(dir) = passage {
+                *a.menu_target.borrow_mut() = Some(dir);
+                passage_popover.set_pointing_to(Some(&at));
+                passage_popover.popup();
+                return;
+            }
             let Some(path) = a.path_for_row(&row) else { return };
             *a.menu_target.borrow_mut() = Some(path);
-            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popover.set_pointing_to(Some(&at));
             popover.popup();
         });
         libbox.add_controller(right_click);
@@ -849,6 +874,15 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     add_action(&window, "trash-open", {
         let a = app.clone();
         move || a.trash_open_document()
+    });
+    add_action(&window, "trash-passage", {
+        let a = app.clone();
+        move || {
+            let dir = a.menu_target.borrow().clone();
+            if let Some(dir) = dir {
+                a.confirm_trash_passage(&dir);
+            }
+        }
     });
     add_action(&window, "trash-listed", {
         let a = app.clone();
@@ -3909,6 +3943,82 @@ impl App {
         self.window.set_title(Some("Omaverse"));
     }
 
+    /// Ask before a whole passage goes: it takes every document in it.
+    fn confirm_trash_passage(self: &Rc<Self>, dir: &Path) {
+        let Some(found) = Passage::load(dir) else { return };
+        let holds: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                let mut names: Vec<String> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| library::kind_of(p).is_some())
+                    .map(|p| passage::piece_label(&p))
+                    .collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default();
+        let body = if holds.is_empty() {
+            "Nothing has been made for it yet.".to_string()
+        } else {
+            format!("Everything made for it goes too: {}.", holds.join(", "))
+        };
+        let dlg = adw::AlertDialog::new(
+            Some(&format!("Move {} to the trash?", found.reference)),
+            Some(&format!(
+                "{body}\n\n{}\n\nThe folder can be put back from your file manager.",
+                self.pretty(dir)
+            )),
+        );
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("trash", "Move to Trash");
+        dlg.set_response_appearance("trash", adw::ResponseAppearance::Destructive);
+        dlg.set_default_response(Some("cancel"));
+        dlg.set_close_response("cancel");
+        let me = self.clone();
+        let dir = dir.to_path_buf();
+        dlg.connect_response(None, move |_, answer| {
+            if answer == "trash" {
+                me.trash_passage(&dir, &found.reference);
+            }
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    fn trash_passage(self: &Rc<Self>, dir: &Path, reference: &str) {
+        // Only ever a passage's own folder: this takes a whole directory, so
+        // it must be one that says it is a passage.
+        if !dir.join(passage::MANIFEST).is_file() {
+            return;
+        }
+        let open_here = self.path.borrow().as_deref().is_some_and(|p| p.starts_with(dir));
+        if open_here {
+            // What is open goes to disk first, so the copy in the trash is
+            // the latest one rather than whatever autosave last caught.
+            self.save_doc();
+            self.dirty_doc.set(false);
+            self.dirty_state.set(false);
+            self.dismiss_removal_offer();
+        }
+        if let Err(e) = gio::File::for_path(dir).trash(gio::Cancellable::NONE) {
+            // Unlike a single document there is no offer to delete outright:
+            // a folder of work with no way back is not worth one more button.
+            eprintln!("omaverse: could not trash {}: {e}", dir.display());
+            self.toasts.add_toast(adw::Toast::new(&format!(
+                "Could not move {reference} to the trash — {e}"
+            )));
+            return;
+        }
+        self.recent.borrow_mut().retain(|p| !p.starts_with(dir));
+        if open_here {
+            self.close_document();
+        }
+        self.refresh_library();
+        self.save_window_state();
+        self.toasts
+            .add_toast(adw::Toast::new(&format!("Moved {reference} to the trash")));
+    }
+
     /// The document the sidebar's own menu is about.
     fn trash_from_sidebar(self: &Rc<Self>) {
         let Some(path) = self.menu_target.borrow().clone() else { return };
@@ -4617,6 +4727,7 @@ impl App {
             self.libbox.remove(&row);
         }
         let mut paths: Vec<Option<PathBuf>> = Vec::new();
+        let mut passages: Vec<(i32, PathBuf)> = Vec::new();
         let groups = library::scan(&self.cfg.borrow().outline_dir);
 
         if groups.is_empty() {
@@ -4640,6 +4751,7 @@ impl App {
                 self.libbox.append(&entry_row(&e.title, Some(e.kind), false));
             }
             for worked in &g.passages {
+                passages.push((paths.len() as i32, worked.dir.clone()));
                 paths.push(None);
                 // Under a book the verses are enough; a passage in no book
                 // has to say which book it means.
@@ -4678,6 +4790,7 @@ impl App {
             }
         }
         *self.lib_paths.borrow_mut() = paths;
+        *self.lib_passages.borrow_mut() = passages;
     }
 
     fn on_library_activated(self: &Rc<Self>, row: &gtk::ListBoxRow) {
