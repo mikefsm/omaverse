@@ -304,6 +304,22 @@ it shows the answer for that field of that word, and pressing it again hides it.
 Parsing codes are spelled out — `qal wayyiqtol 3ms`, `verb aor act ptcp nom sg
 masc` — so there is no table to keep to hand.
 
+### Diagrams
+
+**Diagram**, on a sheet, opens a canvas with the sheet's words waiting in a row
+along the bottom. Pick a stroke from the toolbar and click where it goes; drag a
+word onto a stroke and it is written along it. Pointing at a stroke's button
+says what it is for. The slant that carries a modifier — an article, an
+adjective, an adverb — is the fifth.
+
+A stroke is moved by its middle and resized by either end. A stroke put down
+against another takes hold of it and moves with it afterwards.
+
+| While dragging | |
+|---|---|
+| `Shift`, on a stroke's end | The end moves one way only, across or up and down, so a line is made longer without being tilted |
+| `Ctrl`, on letting go | Puts the thing down without it taking hold of what is next to it |
+
 ### Theming
 
 omaverse follows the current omarchy theme. Themes publish a palette at

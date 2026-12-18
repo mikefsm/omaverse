@@ -755,6 +755,17 @@ pub enum End {
 /// nothing is read sideways, so a word on the subject divider stays level.
 const UPRIGHT_ABOVE: f64 = 1.22; // ~70 degrees
 
+/// Where an end goes when it may only move one way from where it stood:
+/// across if the pointer has gone further across, otherwise up or down. The
+/// other measure stays exactly what it was.
+pub fn along_one_axis(from: (f64, f64), to: (f64, f64)) -> (f64, f64) {
+    if (to.0 - from.0).abs() >= (to.1 - from.1).abs() {
+        (to.0, from.1)
+    } else {
+        (from.0, to.1)
+    }
+}
+
 /// A point along a line, by parameter.
 pub fn point_at(line: &Line, t: f64) -> (f64, f64) {
     (
@@ -1294,4 +1305,13 @@ mod tests {
         assert!(!is_diagram(&sheet), "an interlinear is not a diagram");
         assert!(!is_diagram(""), "and neither is nothing");
     }
+    #[test]
+    fn an_end_held_to_one_axis_goes_the_way_the_pointer_went_furthest() {
+        let from = (100.0, 50.0);
+        assert_eq!(along_one_axis(from, (180.0, 57.0)), (180.0, 50.0), "across, and level");
+        assert_eq!(along_one_axis(from, (40.0, 44.0)), (40.0, 50.0), "back the other way too");
+        assert_eq!(along_one_axis(from, (104.0, 120.0)), (100.0, 120.0), "down, and plumb");
+        assert_eq!(along_one_axis(from, from), from, "not moved at all");
+    }
+
 }

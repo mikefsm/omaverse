@@ -45,7 +45,9 @@ enum Drag {
     /// by what is moving comes along with it.
     MoveLabel { id: String, at: (f64, f64) },
     MoveLine { id: String, at: (f64, f64) },
-    MoveEnd { id: String, end: End },
+    /// An end being pulled, and where it stood when the pull began, which is
+    /// what holding Shift keeps it level or plumb with.
+    MoveEnd { id: String, end: End, from: (f64, f64) },
 }
 
 /// Where a label was drawn: its id and the box around it, in the diagram's own
@@ -588,7 +590,18 @@ impl Canvas {
                         d.shift_line(&id, px - at.0, py - at.1);
                         *c.drag.borrow_mut() = Drag::MoveLine { id, at: (px, py) };
                     }
-                    Drag::MoveEnd { id, end } => {
+                    Drag::MoveEnd { id, end, from } => {
+                        // Holding Shift moves the end one way only, across
+                        // or up and down, so a line can be made longer
+                        // without being tilted.
+                        let straight = g
+                            .current_event_state()
+                            .contains(gdk::ModifierType::SHIFT_MASK);
+                        let (px, py) = if straight {
+                            crate::diagram::along_one_axis(from, (px, py))
+                        } else {
+                            (px, py)
+                        };
                         if let Some(l) = d.line_mut(&id) {
                             match end {
                                 End::First => {
@@ -840,7 +853,11 @@ impl Handle {
         let Some(d) = held.as_ref() else { return Drag::None };
         let Some(line) = d.line_at(x, y, GRAB) else { return Drag::None };
         if let Some(end) = d.end_at(line, x, y, GRAB) {
-            return Drag::MoveEnd { id: line.id.clone(), end };
+            let from = match end {
+                End::First => (line.x1, line.y1),
+                End::Second => (line.x2, line.y2),
+            };
+            return Drag::MoveEnd { id: line.id.clone(), end, from };
         }
         Drag::MoveLine { id: line.id.clone(), at: (x, y) }
     }
