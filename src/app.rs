@@ -57,6 +57,7 @@ button.oma-step-near { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif;
 button.oma-step-near:hover { opacity: 0.7; }
 .oma-step-ask { font-size: 8.5pt; opacity: 0.6; }
 button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
+.oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-zoom { background: @window_bg_color; border-radius: 8px; opacity: 0.92; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }

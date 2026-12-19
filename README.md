@@ -341,6 +341,9 @@ word is shown in its place. A diagram keeps its own copy of this, so after
 working on the sheet press the refresh button in the toolbar to bring the diagram
 up to date — a diagram made before this was added needs that once.
 
+Above the waiting words a bar says how many have been placed and how many are
+left.
+
 A stroke is moved by its middle and resized by either end. A stroke put down
 against another takes hold of it and moves with it afterwards.
 

@@ -88,6 +88,8 @@ pub struct Canvas {
     detach: gtk::Button,
     /// Says how far in the canvas is zoomed, and puts it back to actual size.
     zoom_one: gtk::Button,
+    /// How many of the sheet's words have been placed.
+    progress: gtk::ProgressBar,
 }
 
 impl Canvas {
@@ -114,6 +116,14 @@ impl Canvas {
         // glide still running underneath a drag moves the canvas out from
         // under the pointer, and every coordinate is relative to the canvas.
         scroller.set_kinetic_scrolling(false);
+        // Nor may it move because the canvas was clicked. The canvas takes
+        // the keyboard when it is, and a window onto something that takes
+        // the keyboard scrolls to show it -- which for a canvas far larger
+        // than the window means back to its top left corner, out from under
+        // the click that was being answered.
+        if let Some(port) = scroller.child().and_downcast::<gtk::Viewport>() {
+            port.set_scroll_to_focus(false);
+        }
 
         // ---- palette -------------------------------------------------------
         let palette = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -246,6 +256,15 @@ impl Canvas {
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(&over);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        // How far along the diagram is: the words placed, of the words there are.
+        let progress = gtk::ProgressBar::new();
+        progress.set_show_text(true);
+        progress.add_css_class("oma-progress");
+        progress.set_margin_top(4);
+        progress.set_margin_start(12);
+        progress.set_margin_end(12);
+        progress.set_visible(false);
+        root.append(&progress);
         root.append(&bank_scroll);
 
         let canvas = Canvas {
@@ -265,6 +284,7 @@ impl Canvas {
             resync: resync.clone(),
             detach: detach.clone(),
             zoom_one: zoom_one.clone(),
+            progress: progress.clone(),
         };
 
         canvas.wire_drawing();
@@ -321,6 +341,7 @@ impl Canvas {
             scroller: self.scroller.clone(),
             detach: self.detach.clone(),
             zoom_one: self.zoom_one.clone(),
+            progress: self.progress.clone(),
         }
     }
 
@@ -859,6 +880,8 @@ struct Handle {
     scroller: gtk::ScrolledWindow,
     detach: gtk::Button,
     zoom_one: gtk::Button,
+    /// How many of the sheet's words have been placed.
+    progress: gtk::ProgressBar,
 }
 
 impl Handle {
@@ -1102,7 +1125,18 @@ impl Handle {
             gtk::TextDirection::Ltr
         });
         let held = self.doc.borrow();
-        let Some(d) = held.as_ref() else { return };
+        let Some(d) = held.as_ref() else {
+            self.progress.set_visible(false);
+            return;
+        };
+        let (placed, all) = d.placed();
+        self.progress.set_visible(all > 0);
+        self.progress.set_fraction(placed as f64 / all.max(1) as f64);
+        self.progress.set_text(Some(&match all - placed {
+            0 => format!("All {all} words placed"),
+            1 => format!("{placed} of {all} words placed · 1 left"),
+            left => format!("{placed} of {all} words placed · {left} left"),
+        }));
         for word in d.bank() {
             let chip = gtk::Label::new(Some(&word.text));
             chip.add_css_class("oma-chip");

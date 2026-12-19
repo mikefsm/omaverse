@@ -347,6 +347,12 @@ impl Diagram {
         self.words.iter().filter(|w| !self.is_placed(&w.id)).collect()
     }
 
+    /// How many of the sheet's words are on the canvas, and how many there
+    /// are.
+    pub fn placed(&self) -> (usize, usize) {
+        (self.words.iter().filter(|w| self.is_placed(&w.id)).count(), self.words.len())
+    }
+
     pub fn is_placed(&self, word_id: &str) -> bool {
         self.labels.iter().any(|l| l.word.as_deref() == Some(word_id))
     }
@@ -1365,6 +1371,21 @@ mod tests {
 
         let bare = BankWord::of(&crate::interlinear::Word::new("w2", "καὶ"));
         assert_eq!(bare.about(), None);
+    }
+
+    #[test]
+    fn the_words_placed_are_counted_against_the_words_there_are() {
+        let mut sheet = Interlinear::new("Jude 4", crate::interlinear::Language::Greek);
+        for (n, text) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            sheet.words.push(crate::interlinear::Word::new(format!("w{}", n + 1), *text));
+        }
+        let mut d = Diagram::from_interlinear(&sheet, None);
+        assert_eq!(d.placed(), (0, 3));
+        let label = d.place("w2", 10.0, 10.0).unwrap();
+        d.place("w2", 50.0, 50.0);
+        assert_eq!(d.placed(), (1, 3), "a word is placed once however often it is asked for");
+        d.remove_label(&label);
+        assert_eq!(d.placed(), (0, 3), "and is back to be placed when taken off");
     }
 
 }
