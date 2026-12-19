@@ -17,6 +17,13 @@ install -Dm644 "data/${APP}.desktop" "${APPS}/${APP}.desktop"
 install -Dm644 "data/${APP}.svg"     "${ICONS}/${APP}.svg"
 install -Dm644 "data/${APP}.metainfo.xml" "${META}/${APP}.metainfo.xml"
 
+# The face a sermon is written in, IBM Plex Mono, under the Open Font License.
+FONTS="${HOME}/.local/share/fonts/omaverse"
+for font in fonts/*.ttf; do
+  install -Dm644 "${font}" "${FONTS}/$(basename "${font}")"
+done
+fc-cache -f "${FONTS}" 2>/dev/null || true
+
 update-desktop-database "${APPS}" 2>/dev/null || true
 gtk4-update-icon-cache -qtf "${HOME}/.local/share/icons/hicolor" 2>/dev/null \
   || gtk-update-icon-cache -qtf "${HOME}/.local/share/icons/hicolor" 2>/dev/null \

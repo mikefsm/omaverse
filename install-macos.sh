@@ -25,6 +25,10 @@ cargo build --release
 APP="${HOME}/Applications/Omaverse.app"
 rm -rf "${APP}"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+
+# The face a sermon is written in, IBM Plex Mono, under the Open Font License.
+mkdir -p "${HOME}/Library/Fonts"
+cp fonts/*.ttf "${HOME}/Library/Fonts/" 2>/dev/null || true
 install -m755 target/release/omaverse "${APP}/Contents/MacOS/omaverse-bin"
 
 # Started from the Finder an app is given almost no environment, so say where

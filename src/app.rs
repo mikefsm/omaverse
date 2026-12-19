@@ -42,6 +42,21 @@ const STYLE_MS: u64 = 200;
 const SAVE_DOC_MS: u64 = 800;
 const SAVE_STATE_MS: u64 = 2000;
 const WATCH_MS: u64 = 1500;
+/// The size a sermon is written at, in points, and how wide its column is,
+/// in characters: Omawrite's twenty pixels and sixty-five characters.
+const WRITE_SIZE: f64 = 15.0;
+const WRITE_COLUMN: i32 = 65;
+
+/// What can be set beside a sermon while it is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Beside {
+    /// A sheet's glosses read as running text: the writer's own English.
+    English(PathBuf),
+    /// A sheet's words in their own language.
+    Text(PathBuf),
+    /// Another document of the passage: its notes, say.
+    File(PathBuf),
+}
 
 const CSS: &str = "
 .oma-doc { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
@@ -65,6 +80,8 @@ button.oma-step-near:hover { opacity: 0.7; }
 button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 5px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.oma-wordcount { font-family: 'IBM Plex Mono', monospace; font-size: 8.5pt; opacity: 0.55; }
+.oma-beside { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
 .oma-home-title { font-size: 26pt; font-weight: 800; }
 .oma-read-heading { font-weight: 700; opacity: 0.7; }
 .oma-read-panel { padding: 10px 28px 12px 28px; border-top: 1px solid alpha(currentColor, 0.15); }
@@ -165,6 +182,23 @@ pub struct App {
     /// The interlinear surface, shown instead of the outline for a sheet.
     grid: WordGrid,
     stepper: Stepper,
+    /// Set while a sermon is open: it is written as a page of plain
+    /// Markdown, with none of an outline's apparatus. See `writer`.
+    writing: Cell<bool>,
+    /// Set while the column is waiting to be put in the middle.
+    fitting: Rc<Cell<bool>>,
+    write_size: Cell<f64>,
+    write_css: gtk::CssProvider,
+    word_count: gtk::Label,
+    doc_scroll: gtk::ScrolledWindow,
+    /// The outline, or what is set beside a sermon, at the page's left.
+    side_stack: gtk::Stack,
+    beside_btn: gtk::ToggleButton,
+    beside_dd: gtk::DropDown,
+    beside_view: gtk::TextView,
+    beside_sources: RefCell<Vec<(String, Beside)>>,
+    beside_choice: RefCell<String>,
+    beside_setting: Cell<bool>,
     home: crate::home::Home,
     /// Set while a text is being fetched for reading, so it is asked for once.
     fetching: Cell<bool>,
@@ -308,13 +342,58 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     details_text.set_wrap(true);
     details_bar.set_child(Some(&details_text));
     details_bar.set_visible(false);
+    // How long the sermon is, in the corner, as a writing page says it.
+    let word_count = gtk::Label::new(None);
+    word_count.add_css_class("oma-wordcount");
+    word_count.set_halign(gtk::Align::End);
+    word_count.set_valign(gtk::Align::End);
+    word_count.set_margin_end(16);
+    word_count.set_margin_bottom(10);
+    word_count.set_can_target(false);
+    word_count.set_visible(false);
+    doc_overlay.add_overlay(&word_count);
+
+    // What is set beside a sermon: the passage in the writer's own English,
+    // or in its own language, or the notes on it.
+    let beside_dd = gtk::DropDown::from_strings(&[]);
+    beside_dd.set_margin_top(8);
+    beside_dd.set_margin_bottom(4);
+    beside_dd.set_margin_start(8);
+    beside_dd.set_margin_end(8);
+    let beside_view = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .wrap_mode(gtk::WrapMode::Word)
+        .left_margin(16)
+        .right_margin(14)
+        .top_margin(8)
+        .bottom_margin(60)
+        .pixels_below_lines(8)
+        .build();
+    beside_view.add_css_class("oma-beside");
+    beside_view.buffer().create_tag(
+        Some("verse"),
+        &[("scale", &0.7), ("weight", &700), ("foreground", &"rgba(140,143,150,1)")],
+    );
+    let beside_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&beside_view)
+        .build();
+    let beside = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    beside.append(&beside_dd);
+    beside.append(&beside_scroll);
+    let side_stack = gtk::Stack::new();
+    side_stack.add_named(&outline_scroll, Some("outline"));
+    side_stack.add_named(&beside, Some("beside"));
+
     let doc_side = gtk::Box::new(gtk::Orientation::Vertical, 0);
     doc_side.append(&details_bar);
     doc_side.append(&doc_overlay);
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .start_child(&outline_scroll)
+        .start_child(&side_stack)
         .end_child(&doc_side)
         .resize_start_child(false)
         .shrink_start_child(false)
@@ -446,6 +525,13 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     to_sheet.set_visible(false);
     header.pack_end(&to_sheet);
 
+    let beside_btn = gtk::ToggleButton::new();
+    beside_btn.set_icon_name("view-dual-symbolic");
+    beside_btn.set_tooltip_text(Some("Show the passage beside the sermon"));
+    beside_btn.set_active(wstate.beside_open.unwrap_or(true));
+    beside_btn.set_visible(false);
+    header.pack_end(&beside_btn);
+
     let related_btn = gtk::Button::with_label("Related");
     related_btn.set_tooltip_text(Some("What else covers this passage (Ctrl+R)"));
     related_btn.set_visible(false);
@@ -530,6 +616,19 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         doc_overlay: doc_overlay.clone(),
         grid,
         stepper,
+        writing: Cell::new(false),
+        fitting: Rc::new(Cell::new(false)),
+        write_size: Cell::new(wstate.write_size.unwrap_or(WRITE_SIZE)),
+        write_css: gtk::CssProvider::new(),
+        word_count: word_count.clone(),
+        doc_scroll: doc_scroll.clone(),
+        side_stack: side_stack.clone(),
+        beside_btn: beside_btn.clone(),
+        beside_dd: beside_dd.clone(),
+        beside_view: beside_view.clone(),
+        beside_sources: RefCell::new(Vec::new()),
+        beside_choice: RefCell::new(wstate.beside_choice.clone().unwrap_or_default()),
+        beside_setting: Cell::new(false),
         home,
         fetching: Cell::new(false),
         fetch_queue: RefCell::new(Vec::new()),
@@ -607,6 +706,34 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     {
         let a = app.clone();
         app.canvas.connect_resync(move |name| a.resync_diagram(&name));
+    }
+    {
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(&app.window),
+            &app.write_css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        app.set_write_size(app.write_size.get());
+        // The column is kept in the middle of whatever room there is.
+        let a = app.clone();
+        app.doc_scroll.hadjustment().connect_page_size_notify(move |_| a.fit_column());
+        let a = app.clone();
+        app.beside_btn.connect_toggled(move |_| {
+            a.show_beside();
+            a.save_window_state();
+        });
+        let a = app.clone();
+        app.beside_dd.connect_selected_notify(move |dd| {
+            if a.beside_setting.get() {
+                return;
+            }
+            let chosen = a.beside_sources.borrow().get(dd.selected() as usize).map(|(label, _)| label.clone());
+            if let Some(chosen) = chosen {
+                *a.beside_choice.borrow_mut() = chosen;
+                a.show_beside();
+                a.save_window_state();
+            }
+        });
     }
     {
         let a = app.clone();
@@ -876,6 +1003,10 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             if a.note_open.get() {
                 return glib::Propagation::Proceed;
             }
+            // A sermon has its own keys, and none of an outline's.
+            if a.writing.get() {
+                return a.writer_key(key, state);
+            }
             let enter = key == gdk::Key::Return || key == gdk::Key::KP_Enter;
             // Command stands for Ctrl on a Mac.
             let ctrl = state
@@ -968,6 +1099,14 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         keys.connect_key_pressed(move |_, key, _, state| {
             if !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK) {
                 return glib::Propagation::Proceed;
+            }
+            // While a sermon is being written its keys come first: Ctrl+I
+            // is italic there, not a new interlinear.
+            if a.writing.get()
+                && a.view.has_focus()
+                && a.writer_key(key, state) == glib::Propagation::Stop
+            {
+                return glib::Propagation::Stop;
             }
             match key {
                 gdk::Key::i | gdk::Key::I => {
@@ -1594,6 +1733,9 @@ impl App {
     }
 
     fn draw_gutter(&self, area: &gtk::DrawingArea, cr: &gtk4::cairo::Context) {
+        if self.writing.get() {
+            return;
+        }
         let collapsed = self.dstate.borrow().collapsed.clone();
         let colour = area.color();
         for (line, path, holds_something) in self.visible_headings() {
@@ -1612,6 +1754,9 @@ impl App {
 
     /// The toggle whose triangle is under the pointer, if there is one.
     fn triangle_under(&self, x: f64, y: f64) -> Option<NodePath> {
+        if self.writing.get() {
+            return None;
+        }
         self.visible_headings().into_iter().find_map(|(line, path, _)| {
             let (cx, cy) = self.triangle_spot(line)?;
             ((x - cx).abs() <= 10.0 && (y - cy).abs() <= 11.0).then_some(path)
@@ -2515,6 +2660,9 @@ impl App {
     }
 
     fn restyle(&self) {
+        if self.writing.get() {
+            return self.restyle_writing();
+        }
         self.loading.set(true);
         let (first, last) = self.visible_lines();
         docview::restyle_range(
@@ -2552,6 +2700,10 @@ impl App {
     /// incrementally keeps nesting trivial -- a collapsed section inside another
     /// collapsed section is simply never folded separately.
     fn apply_folds(&self) {
+        // A sermon has no sections to close.
+        if self.writing.get() {
+            return;
+        }
         self.unfold_all();
 
         // Anything with content under it may fold: the gutter triangle beside
@@ -2996,7 +3148,11 @@ impl App {
         // top of the file -- which is exactly what corrupted a document.
         self.folds.borrow_mut().clear();
         self.buffer.set_text(text);
-        docview::restyle(&self.buffer);
+        if self.writing.get() {
+            self.restyle_writing();
+        } else {
+            docview::restyle(&self.buffer);
+        }
         self.loading.set(false);
     }
 
@@ -3063,6 +3219,7 @@ impl App {
 
     pub fn open(&self, path: &PathBuf) {
         self.dismiss_removal_offer();
+        self.set_writing(None);
         // Whatever is open goes to disk first, whichever kind is arriving:
         // autosave is on a timer, so switching can otherwise outrun it.
         if self.path.borrow().is_some() {
@@ -3094,6 +3251,9 @@ impl App {
         self.related_btn.set_visible(true);
         *self.path.borrow_mut() = Some(path.clone());
         self.sync_details_bar();
+        // A sermon is written as a page, not worked as an outline.
+        let sermon = path.file_name().is_some_and(|n| n == "Sermon.md");
+        self.set_writing(passage::folder_of(path).filter(|_| sermon).as_deref());
         *self.dstate.borrow_mut() = state::load_doc_state(path);
         *self.selected.borrow_mut() = None;
         self.set_text(&src);
@@ -4413,6 +4573,290 @@ impl App {
         self.toasts.add_toast(adw::Toast::new(&format!("{verb} “{title}”")));
     }
 
+    // ---- writing a sermon --------------------------------------------------
+
+    /// Turn the page into one for writing a sermon on, with the passage in
+    /// this folder to set beside it, or back into one for an outline.
+    fn set_writing(&self, passage: Option<&Path>) {
+        let on = passage.is_some();
+        if !on && !self.writing.get() {
+            return;
+        }
+        self.writing.set(on);
+        if on {
+            self.view.add_css_class("oma-write");
+            self.view.set_top_margin(44);
+        } else {
+            self.view.remove_css_class("oma-write");
+            self.view.set_top_margin(16);
+            self.view.set_left_margin(12);
+            self.view.set_right_margin(36);
+        }
+        self.word_count.set_visible(on);
+        self.beside_btn.set_visible(on);
+        self.side_stack.set_visible_child_name(if on { "beside" } else { "outline" });
+        match passage {
+            Some(dir) => self.fill_beside(dir),
+            None => self.side_stack.set_visible(true),
+        }
+        self.fit_column();
+        self.queue_gutter();
+    }
+
+    /// Set the size a sermon is written at.
+    fn set_write_size(&self, points: f64) {
+        let points = points.clamp(WRITE_SIZE * 0.5, WRITE_SIZE * 3.0);
+        self.write_size.set(points);
+        self.write_css.load_from_string(&format!(
+            "textview.oma-write {{ font-family: 'IBM Plex Mono', monospace; font-size: {points:.1}pt; }}"
+        ));
+        // The column is counted in characters, so it changes with them, once
+        // the new size has taken.
+        self.fit_column();
+    }
+
+    /// Put the column in the middle, once the page has settled. Margins are
+    /// never changed while the page is being laid out: a text view asked to
+    /// lay itself out again from inside its own layout gives up altogether.
+    fn fit_column(&self) {
+        if !self.writing.get() || self.fitting.replace(true) {
+            return;
+        }
+        let view = self.view.clone();
+        let scroll = self.doc_scroll.clone();
+        let fitting = self.fitting.clone();
+        glib::timeout_add_local_once(Duration::from_millis(30), move || {
+            fitting.set(false);
+            if view.has_css_class("oma-write") {
+                fit_column(&view, &scroll);
+            }
+        });
+    }
+
+    /// Style the page as a sermon is styled, and count its words.
+    fn restyle_writing(&self) {
+        let was = self.loading.replace(true);
+        let buffer = &self.buffer;
+        let text = self.text();
+        let insert = buffer.iter_at_mark(&buffer.get_insert());
+        let caret =
+            (!buffer.has_selection()).then(|| (insert.line() as usize, insert.line_offset() as usize));
+        let (start, end) = buffer.bounds();
+        buffer.remove_all_tags(&start, &end);
+        for (n, (line, raw)) in crate::writer::paint(&text, caret).iter().zip(text.lines()).enumerate() {
+            let Some(line_start) = buffer.iter_at_line(n as i32) else { continue };
+            let at = |offset: usize| {
+                let mut it = line_start;
+                it.forward_chars(offset as i32);
+                it
+            };
+            for run in &line.runs {
+                use crate::writer::Look;
+                let tag = match run.look {
+                    Look::Marker => "w-marker",
+                    Look::Heading => "w-heading",
+                    Look::Strong => "strong",
+                    Look::Em => "em",
+                    Look::Code => "code",
+                    Look::Strike => "w-strike",
+                    Look::Quote => "w-quote",
+                    Look::Link => "w-link",
+                    Look::Note => "note",
+                    Look::Hidden => "marker",
+                };
+                buffer.apply_tag_by_name(tag, &at(run.from), &at(run.to));
+            }
+            if let (true, Some(speller)) = (line.prose, self.speller.as_ref()) {
+                for (from, to) in crate::spell::words(raw) {
+                    let word: String = raw.chars().take(to).skip(from).collect();
+                    if !speller.is_correct(&word) {
+                        buffer.apply_tag_by_name("misspelled", &at(from), &at(to));
+                    }
+                }
+            }
+        }
+        self.loading.set(was);
+        let words = crate::writer::word_count(&text);
+        self.word_count.set_text(&format!("{words} {}", if words == 1 { "word" } else { "words" }));
+    }
+
+    /// Make a change to the sermon as one edit, so one undo takes it back.
+    fn writer_edit(&self, edit: crate::writer::Edit) {
+        let buffer = &self.buffer;
+        buffer.begin_user_action();
+        let (mut from, mut to) = (buffer.iter_at_offset(edit.from as i32), buffer.iter_at_offset(edit.to as i32));
+        if edit.from != edit.to {
+            buffer.delete(&mut from, &mut to);
+        }
+        if !edit.text.is_empty() {
+            buffer.insert(&mut buffer.iter_at_offset(edit.from as i32), &edit.text);
+        }
+        buffer.end_user_action();
+        buffer.select_range(
+            &buffer.iter_at_offset(edit.select.1 as i32),
+            &buffer.iter_at_offset(edit.select.0 as i32),
+        );
+        self.view.scroll_mark_onscreen(&buffer.get_insert());
+    }
+
+    /// The keys a sermon is written with. They are Omawrite's.
+    fn writer_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        use crate::writer;
+        let ctrl = state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let alt = state.contains(gdk::ModifierType::ALT_MASK);
+        let text = self.text();
+        let insert = self.buffer.iter_at_mark(&self.buffer.get_insert()).offset() as usize;
+        let (start, end) = self
+            .buffer
+            .selection_bounds()
+            .map(|(a, b)| (a.offset() as usize, b.offset() as usize))
+            .unwrap_or((insert, insert));
+
+        let edit = match key {
+            gdk::Key::Return | gdk::Key::KP_Enter if !ctrl && !alt => {
+                Some(writer::smart_return(&text, start, end, shift))
+            }
+            gdk::Key::BackSpace if !ctrl && !alt && !shift && start == end => {
+                match writer::backspace_break(&text, start) {
+                    Some(edit) => Some(edit),
+                    None => return glib::Propagation::Proceed,
+                }
+            }
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab if !ctrl && !alt => {
+                let out = shift || key == gdk::Key::ISO_Left_Tab;
+                match writer::indent_list(&text, start, end, out) {
+                    Some(edit) => Some(edit),
+                    // Shift+Tab outside a list does nothing, and does not
+                    // walk the focus off the page either.
+                    None if out => return glib::Propagation::Stop,
+                    None => return glib::Propagation::Proceed,
+                }
+            }
+            gdk::Key::b | gdk::Key::B if ctrl && !shift => Some(writer::toggle_wrap(&text, start, end, "**")),
+            gdk::Key::i | gdk::Key::I if ctrl && !shift => Some(writer::toggle_wrap(&text, start, end, "*")),
+            gdk::Key::x | gdk::Key::X if ctrl && shift => Some(writer::toggle_wrap(&text, start, end, "~~")),
+            gdk::Key::k | gdk::Key::K if ctrl && !shift => Some(writer::link(&text, start, end)),
+            _ => None,
+        };
+        if let Some(edit) = edit {
+            self.writer_edit(edit);
+            return glib::Propagation::Stop;
+        }
+
+        match key {
+            gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add if ctrl => {
+                self.set_write_size(self.write_size.get() * 1.1);
+            }
+            gdk::Key::minus | gdk::Key::KP_Subtract if ctrl => {
+                self.set_write_size(self.write_size.get() / 1.1);
+            }
+            gdk::Key::_0 | gdk::Key::KP_0 if ctrl => self.set_write_size(WRITE_SIZE),
+            gdk::Key::z | gdk::Key::Z if ctrl => {
+                if shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            }
+            gdk::Key::y | gdk::Key::Y if ctrl => self.redo(),
+            gdk::Key::F7 => self.show_spelling(),
+            gdk::Key::a | gdk::Key::A if ctrl && shift => self.annotate_selection(),
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    }
+
+    /// Find what there is in a passage's folder to set beside its sermon.
+    fn fill_beside(&self, dir: &Path) {
+        let mut english = Vec::new();
+        let mut texts = Vec::new();
+        let mut files = Vec::new();
+        let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        names.sort();
+        for path in names {
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            match library::kind_of(&path) {
+                Some(library::Kind::Interlinear) => {
+                    let language = stem.split(' ').next().unwrap_or("").to_string();
+                    english.push((format!("My English, from the {language}"), Beside::English(path.clone())));
+                    texts.push((format!("The {language} text"), Beside::Text(path)));
+                }
+                Some(library::Kind::Diagram) => {}
+                _ if path.extension().is_some_and(|e| e == "md")
+                    && path.file_name().is_some_and(|n| n != "Sermon.md") =>
+                {
+                    files.push((stem, Beside::File(path)));
+                }
+                _ => {}
+            }
+        }
+        english.extend(texts);
+        english.extend(files);
+
+        self.beside_setting.set(true);
+        let labels: Vec<&str> = english.iter().map(|(label, _)| label.as_str()).collect();
+        self.beside_dd.set_model(Some(&gtk::StringList::new(&labels)));
+        let chosen = self.beside_choice.borrow().clone();
+        let at = english.iter().position(|(label, _)| *label == chosen).unwrap_or(0);
+        if !english.is_empty() {
+            self.beside_dd.set_selected(at as u32);
+        }
+        self.beside_setting.set(false);
+        self.beside_btn.set_sensitive(!english.is_empty());
+        *self.beside_sources.borrow_mut() = english;
+        self.show_beside();
+    }
+
+    /// Show, or put away, what was chosen to go beside the sermon.
+    fn show_beside(&self) {
+        if !self.writing.get() {
+            return;
+        }
+        let source = self
+            .beside_sources
+            .borrow()
+            .get(self.beside_dd.selected() as usize)
+            .map(|(_, source)| source.clone());
+        let shown = self.beside_btn.is_active() && source.is_some();
+        self.side_stack.set_visible(shown);
+        let Some(source) = source.filter(|_| shown) else { return };
+
+        let buffer = self.beside_view.buffer();
+        buffer.set_text("");
+        let mut end = buffer.end_iter();
+        let mut right_to_left = false;
+        match &source {
+            Beside::File(path) => {
+                buffer.insert(&mut end, &std::fs::read_to_string(path).unwrap_or_default());
+            }
+            Beside::English(path) | Beside::Text(path) => {
+                let english = matches!(source, Beside::English(_));
+                let sheet = std::fs::read_to_string(path).ok().and_then(|text| Interlinear::parse(&text).ok());
+                match sheet {
+                    Some(sheet) => {
+                        right_to_left = !english && sheet.language.right_to_left();
+                        for (verse, words) in crate::writer::verses(&sheet, english) {
+                            if !verse.is_empty() {
+                                buffer.insert_with_tags_by_name(&mut end, &format!("{verse}\u{00a0}\u{00a0}"), &["verse"]);
+                            }
+                            buffer.insert(&mut end, &words);
+                            buffer.insert(&mut end, "\n");
+                        }
+                    }
+                    None => buffer.insert(&mut end, "This sheet could not be read."),
+                }
+            }
+        }
+        self.beside_view.set_direction(if right_to_left {
+            gtk::TextDirection::Rtl
+        } else {
+            gtk::TextDirection::Ltr
+        });
+    }
+
     /// Go to the home page, putting away whatever is open.
     fn show_home(&self) {
         self.dismiss_removal_offer();
@@ -4666,6 +5110,7 @@ impl App {
 
     /// Put the window back to having nothing open.
     fn close_document(&self) {
+        self.set_writing(None);
         *self.path.borrow_mut() = None;
         *self.sheet.borrow_mut() = None;
         self.canvas.clear();
@@ -5978,6 +6423,9 @@ kept, so neither is lost.",
             sidebar_open: Some(self.split.shows_sidebar()),
             last_file: self.path.borrow().clone(),
             recent: self.recent.borrow().clone(),
+            write_size: Some(self.write_size.get()),
+            beside_open: Some(self.beside_btn.is_active()),
+            beside_choice: Some(self.beside_choice.borrow().clone()).filter(|c| !c.is_empty()),
         });
     }
 }
@@ -6138,4 +6586,20 @@ fn plain_row(text: &str, classes: &[&str], wrap: bool) -> gtk::ListBoxRow {
 
 fn count_descendants(n: &crate::model::Node) -> usize {
     n.children.len() + n.children.iter().map(count_descendants).sum::<usize>()
+}
+
+/// Put a sermon's column in the middle of the room there is: sixty-five
+/// characters wide, or as near as the window allows.
+fn fit_column(view: &gtk::TextView, scroll: &gtk::ScrolledWindow) {
+    let width = scroll.width();
+    if width <= 0 {
+        return;
+    }
+    let character = view.create_pango_layout(Some("0")).pixel_size().0.max(1);
+    let column = (character * WRITE_COLUMN).min((width - character * 20).max(360)).min((width - 48).max(0));
+    let side = ((width - column) / 2).max(12);
+    if view.left_margin() != side {
+        view.set_left_margin(side);
+        view.set_right_margin(side);
+    }
 }

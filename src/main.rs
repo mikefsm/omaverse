@@ -22,6 +22,7 @@ mod spell;
 mod state;
 mod stepper;
 mod wordgrid;
+mod writer;
 mod theme;
 
 use gtk4::gio;

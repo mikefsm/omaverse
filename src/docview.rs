@@ -383,6 +383,26 @@ pub fn install_tags(buffer: &gtk::TextBuffer) {
         .build();
     table.add(&note);
 
+    // A sermon is written as plain Markdown, its markers greyed back and not
+    // hidden: see `writer`.
+    table.add(&gtk::TextTag::builder().name("w-marker").foreground("rgba(140,143,150,0.85)").build());
+    table.add(&gtk::TextTag::builder().name("w-heading").weight(700).build());
+    table.add(&gtk::TextTag::builder().name("w-strike").strikethrough(true).build());
+    table.add(
+        &gtk::TextTag::builder()
+            .name("w-quote")
+            .style(gtk4::pango::Style::Italic)
+            .foreground("rgba(140,143,150,1)")
+            .build(),
+    );
+    table.add(
+        &gtk::TextTag::builder()
+            .name("w-link")
+            .underline(gtk4::pango::Underline::Single)
+            .foreground("#2f7fbf")
+            .build(),
+    );
+
     // Applied over a collapsed section's range.
     let folded = gtk::TextTag::builder().name("folded").invisible(true).build();
     table.add(&folded);

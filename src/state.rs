@@ -34,6 +34,14 @@ pub struct WindowState {
     /// outside the scanned directory would otherwise become unreachable.
     #[serde(default)]
     pub recent: Vec<PathBuf>,
+    /// The size of the type a sermon is written in, in points.
+    #[serde(default)]
+    pub write_size: Option<f64>,
+    /// Whether something is shown beside a sermon, and what.
+    #[serde(default)]
+    pub beside_open: Option<bool>,
+    #[serde(default)]
+    pub beside_choice: Option<String>,
 }
 
 /// Cap on remembered recent files.

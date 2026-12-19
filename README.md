@@ -452,6 +452,41 @@ no restart.
 Typography is deliberately left alone: the serif body and the outline keep
 their faces and sizes and simply inherit the themed foreground.
 
+### Writing a sermon
+
+A passage's `Sermon.md` does not open as an outline. It opens as a page to
+write on: one column of plain Markdown in a typewriter's face, with nothing
+beside the text that opens or closes. This is the way of writing of
+[Omawrite](https://github.com/omacom/omawrite), the Markdown writing app that
+comes with Omarchy, brought inside so that a sermon is written where its
+passage was worked.
+
+The file is shown as it is written. A heading keeps its `#`, greyed back, and
+is set bold; a list keeps its bullets; emphasis is drawn, and its markers go
+out of sight until the caret comes to them. The word count is in the corner.
+
+| Key | Does |
+| --- | --- |
+| `Enter` | Ends the paragraph, with a blank line after it; in a list, the next item; on an empty item, ends the list |
+| `Shift+Enter` | A new line and nothing more |
+| `Backspace` | Just after a paragraph break, takes both lines of it back at once |
+| `Tab`, `Shift+Tab` | Nest a list item four spaces deeper, or lift it out |
+| `Ctrl+B`, `Ctrl+I`, `Ctrl+Shift+X` | Bold, italic, strikethrough, on and off |
+| `Ctrl+K` | A link |
+| `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Larger, smaller, the usual size |
+
+On a Mac, Command does for Ctrl. Saving, undo, spelling and notes are as
+everywhere else.
+
+The button at the right of the header sets the passage **beside** the sermon,
+at the left, and puts it away again. The menu above it chooses what: your own
+English, which is the glosses of the passage's interlinear read as running
+text, verse by verse; the Greek or Hebrew itself; or the passage's notes.
+What was showing is what shows the next time.
+
+The face is IBM Plex Mono, which is installed with the program (see
+`fonts/OFL.txt`).
+
 ### Notes
 
 Select some words and press `Ctrl+Shift+A`, or click any underlined phrase. The
