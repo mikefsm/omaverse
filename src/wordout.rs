@@ -60,6 +60,8 @@ fn note_definition(line: &str) -> Option<(String, String)> {
 /// A line's words as runs, its emphasis read and the marks that made it left
 /// out, and its footnotes numbered as they are called.
 fn runs(line: &str, numbers: &mut Vec<String>) -> Vec<Run> {
+    // `--` is typed for a dash, and is set as one.
+    let line = &crate::writer::dashes(line);
     let chars: Vec<char> = line.chars().collect();
     let mut looks = vec![[false; 4]; chars.len()];
     let mut hidden = vec![false; chars.len()];

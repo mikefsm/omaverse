@@ -627,6 +627,8 @@ fn note_definition(line: &str) -> Option<(String, String)> {
 /// raised number. Says, too, where in the words each call falls, counted in
 /// bytes of the words alone, and which footnote it calls.
 fn sermon_markup(line: &str, numbers: &mut Vec<String>) -> (String, Vec<(usize, usize)>) {
+    // `--` is typed for a dash, and is set as one.
+    let line = &crate::writer::dashes(line);
     let chars: Vec<char> = line.chars().collect();
     let mut looks: Vec<Vec<&str>> = vec![Vec::new(); chars.len()];
     let mut hidden = vec![false; chars.len()];

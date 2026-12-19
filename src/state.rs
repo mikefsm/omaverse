@@ -51,6 +51,10 @@ pub struct WindowState {
     /// Whether the program is kept light, whatever the desktop's theme.
     #[serde(default)]
     pub light: Option<bool>,
+    /// Whether a sermon's grammar is checked as it is written. On unless
+    /// it has been turned off.
+    #[serde(default)]
+    pub grammar: Option<bool>,
     /// The headings of the Library that are closed.
     #[serde(default)]
     pub library_closed: Vec<String>,

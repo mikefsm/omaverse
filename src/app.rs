@@ -66,12 +66,27 @@ enum Beside {
 
 /// What reading notes are called where what goes beside a sermon is chosen.
 const READING_NOTES: &str = "Reading notes";
+/// How long one pass of styling may spend reading lines for their grammar.
+const GRAMMAR_AT_ONCE: Duration = Duration::from_millis(25);
+
 /// How large what is beside a sermon is set, in points, until it is changed.
 const BESIDE_SIZE: f64 = 12.5;
 /// How many depths of heading an outline beside a sermon tells apart.
 const OUTLINE_LEVELS: usize = 6;
 
 const CSS: &str = "
+/* Buttons are made to be found and to be hit: larger all through the
+   program than the desktop would have them, and their pictures with them.
+   The window's own, and those of a calendar, are left as they come. */
+button { min-height: 42px; min-width: 42px; }
+button.text-button { padding-left: 16px; padding-right: 16px; font-size: 11.5pt; }
+button image, menubutton image { -gtk-icon-size: 22px; }
+headerbar { min-height: 58px; }
+windowcontrols button { min-height: 24px; min-width: 24px; }
+windowcontrols button image { -gtk-icon-size: 16px; }
+calendar button { min-height: 24px; min-width: 24px; }
+spinbutton button { min-height: 36px; min-width: 36px; }
+spinbutton button image, calendar button image, dropdown image, row image, entry image { -gtk-icon-size: 16px; }
 .oma-doc { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
 .oma-outline { font-size: 10.5pt; }
 .oma-word { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 19pt; }
@@ -90,7 +105,7 @@ button.oma-cell:focus { background: alpha(@accent_bg_color, 0.14); }
 button.oma-step-near { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 26pt; font-weight: normal; opacity: 0.35; }
 button.oma-step-near:hover { opacity: 0.7; }
 .oma-step-ask { font-size: 8.5pt; opacity: 0.6; }
-button.oma-chip-pick { padding: 5px 12px; min-height: 30px; font-weight: normal; }
+button.oma-chip-pick { padding: 5px 14px; min-height: 34px; min-width: 0; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 8px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
 .oma-wordcount progressbar trough, .oma-wordcount progressbar progress { min-height: 6px; border-radius: 3px; }
@@ -108,7 +123,7 @@ button.oma-chip-pick { padding: 5px 12px; min-height: 30px; font-weight: normal;
 .oma-passage { font-weight: 600; }
 .oma-arrow { opacity: 0.55; }
 .oma-piece { font-size: 10pt; opacity: 0.85; }
-.oma-passage-add { min-height: 28px; min-width: 28px; padding: 0; opacity: 0.7; }
+.oma-passage-add { min-height: 32px; min-width: 32px; padding: 0; opacity: 0.7; }
 .oma-coming-bar trough, .oma-coming-bar progress { min-height: 6px; border-radius: 3px; }
 .oma-coming-bar.success progress { background-color: #3a9a5c; }
 .oma-error { color: #e01b24; }
@@ -184,6 +199,8 @@ pub struct App {
     note_open: Cell<bool>,
     /// The disclosure triangles, painted over the text beside each title.
     gutter: RefCell<Option<gtk::DrawingArea>>,
+    /// The words said under each heading of a sermon, by the heading's line.
+    section_words: RefCell<Vec<(usize, usize)>>,
     doc_overlay: gtk::Overlay,
     /// Shown only while an interlinear is open.
     to_diagram: gtk::Button,
@@ -262,6 +279,9 @@ pub struct App {
     canvas: Canvas,
     /// None when no dictionary is installed; spelling is simply not marked then.
     speller: Option<crate::spell::Speller>,
+    /// Grammar, for a sermon, and whether it is asked for.
+    grammar: crate::grammar::Checker,
+    grammar_on: Cell<bool>,
     /// A section lifted by Cut, waiting to be pasted. Kept here rather than on
     /// the system clipboard so cutting a section never clobbers what you copied.
     clipboard: RefCell<Option<crate::model::Node>>,
@@ -735,6 +755,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         width_menu.append(Some(label), Some(&format!("win.write-width::{name}")));
     }
     doc_menu.append_submenu(Some("Sermon width"), &width_menu);
+    doc_menu.append(Some("Check grammar"), Some("win.grammar"));
     doc_menu.append(Some("Move to Trash…"), Some("win.trash-open"));
     let doc_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -811,6 +832,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         conflict_asked: Cell::new(false),
         note_open: Cell::new(false),
         gutter: RefCell::new(None),
+        section_words: RefCell::new(Vec::new()),
         doc_overlay: doc_overlay.clone(),
         grid,
         stepper,
@@ -853,6 +875,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         sheet_history: RefCell::new(Default::default()),
         canvas,
         speller: crate::spell::Speller::new(),
+        grammar: crate::grammar::Checker::new(),
+        grammar_on: Cell::new(wstate.grammar.unwrap_or(true)),
     });
 
     // These closures hold a strong Rc to App, which owns the widgets. The cycle
@@ -1216,13 +1240,22 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let v = view.clone();
         let menu = gtk::GestureClick::new();
         menu.set_button(gdk::BUTTON_SECONDARY);
-        menu.connect_released(move |_, _, x, y| {
+        // Before the text view has the click, which it would answer with its
+        // own menu of cut and paste and so leave this one unseen. A word
+        // marked as misspelled is answered here, with what it might have
+        // been meant for; anywhere else the view's own menu comes up as ever.
+        menu.set_propagation_phase(gtk::PropagationPhase::Capture);
+        menu.connect_pressed(move |gesture, _, x, y| {
             let (bx, by) =
                 v.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-            if let Some(iter) = v.iter_at_location(bx, by) {
-                a.buffer.place_cursor(&iter);
-                a.show_spelling();
+            let Some(iter) = v.iter_at_location(bx, by) else { return };
+            let marked = |name: &str| a.buffer.tag_table().lookup(name).is_some_and(|tag| iter.has_tag(&tag));
+            if !marked("misspelled") && !marked("grammar") {
+                return;
             }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            a.buffer.place_cursor(&iter);
+            a.show_remark();
         });
         view.add_controller(menu);
     }
@@ -1468,6 +1501,19 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             action.set_state(&name.to_variant());
             a.write_column.set(*wide);
             a.fit_column();
+            a.save_window_state();
+        });
+        window.add_action(&action);
+    }
+    {
+        // Grammar marked in a sermon, or not, and remembered.
+        let action = gio::SimpleAction::new_stateful("grammar", None, &app.grammar_on.get().to_variant());
+        let a = app.clone();
+        action.connect_activate(move |action, _| {
+            let on = !a.grammar_on.get();
+            a.grammar_on.set(on);
+            action.set_state(&on.to_variant());
+            a.dirty_style.set(true);
             a.save_window_state();
         });
         window.add_action(&action);
@@ -1894,6 +1940,98 @@ impl App {
         gdk::Rectangle::new(x, y, place.width().max(1), place.height())
     }
 
+    /// Answer for whatever is marked under the cursor: a misspelling first,
+    /// and if the word is spelled rightly, what the grammar has against it.
+    fn show_remark(self: &Rc<Self>) {
+        let at = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let misspelled = self.buffer.tag_table().lookup("misspelled").is_some_and(|tag| at.has_tag(&tag));
+        if misspelled || !self.show_grammar() {
+            self.show_spelling();
+        }
+    }
+
+    /// Say what the grammar has against the words under the cursor, and offer
+    /// what would put them right. Says whether there was anything to say.
+    fn show_grammar(self: &Rc<Self>) -> bool {
+        if !self.writing.get() || !self.grammar_on.get() {
+            return false;
+        }
+        let at = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let column = at.line_offset() as usize;
+        let text = self.text();
+        let Some(raw) = text.lines().nth(at.line() as usize) else { return false };
+        let found = self.grammar.check(raw);
+        let Some(finding) = found.iter().find(|f| column >= f.from && column <= f.to).cloned() else {
+            return false;
+        };
+        let Some(line_start) = self.buffer.iter_at_line(at.line()) else { return false };
+        let base = line_start.offset();
+        let mut start = line_start;
+        start.forward_chars(finding.from as i32);
+
+        let popover = gtk::Popover::new();
+        popover.set_parent(&self.view);
+        popover.set_autohide(true);
+        popover.set_pointing_to(Some(&self.rect_for(&start)));
+
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        column.set_margin_top(8);
+        column.set_margin_bottom(8);
+        column.set_margin_start(8);
+        column.set_margin_end(8);
+        column.set_size_request(260, -1);
+
+        let said = gtk::Label::new(Some(&finding.message));
+        said.set_wrap(true);
+        said.set_max_width_chars(34);
+        said.set_xalign(0.0);
+        said.set_margin_start(6);
+        said.set_margin_end(6);
+        said.set_margin_bottom(4);
+        column.append(&said);
+
+        for fix in &finding.fixes {
+            let button = gtk::Button::with_label(&fix.label);
+            button.add_css_class("flat");
+            button.set_halign(gtk::Align::Fill);
+            let me = self.clone();
+            let popover2 = popover.clone();
+            let fix = fix.clone();
+            button.connect_clicked(move |_| {
+                me.replace_range(base + fix.from as i32, base + fix.to as i32, &fix.text);
+                popover2.popdown();
+            });
+            column.append(&button);
+        }
+
+        column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let ignore = gtk::Button::with_label("Ignore this");
+        ignore.add_css_class("flat");
+        {
+            let me = self.clone();
+            let popover2 = popover.clone();
+            ignore.connect_clicked(move |_| {
+                me.grammar.ignore(&finding);
+                me.dirty_style.set(true);
+                me.restyle();
+                popover2.popdown();
+            });
+        }
+        column.append(&ignore);
+
+        popover.set_child(Some(&column));
+        {
+            let me = self.clone();
+            popover.connect_closed(move |p| {
+                me.note_open.set(false);
+                p.unparent();
+            });
+        }
+        self.note_open.set(true);
+        popover.popup();
+        true
+    }
+
     /// Offer corrections for the misspelled word under the cursor.
     fn show_spelling(self: &Rc<Self>) {
         let Some(speller) = self.speller.as_ref() else { return };
@@ -2069,9 +2207,54 @@ impl App {
         Some((x as f64 - 11.0, y as f64 + spot.height() as f64 / 2.0))
     }
 
+    /// Beside each heading of a sermon, how many words are said under it:
+    /// small and to the right, in the margin where there is one, and at the
+    /// column's edge where there is not.
+    fn draw_section_words(&self, area: &gtk::DrawingArea, cr: &gtk4::cairo::Context) {
+        let colour = area.color();
+        let rect = self.view.visible_rect();
+        let width = self.view.width();
+        let edge = width - self.view.right_margin();
+        for &(line, words) in self.section_words.borrow().iter() {
+            if words == 0 {
+                continue;
+            }
+            let Some(at) = self.buffer.iter_at_line(line as i32) else { continue };
+            let spot = self.view.iter_location(&at);
+            if spot.y() + spot.height() < rect.y() || spot.y() > rect.y() + rect.height() {
+                continue;
+            }
+            let said = if words == 1 { "1 word".to_string() } else { format!("{words} words") };
+            let layout = area.create_pango_layout(Some(&said));
+            let mut font = layout.context().font_description().unwrap_or_default();
+            font.set_size(9 * gtk4::pango::SCALE);
+            layout.set_font_description(Some(&font));
+            let (wide, high) = layout.pixel_size();
+            let (_, y) = self.view.buffer_to_window_coords(gtk::TextWindowType::Widget, spot.x(), spot.y());
+            let x = if width - edge >= wide + 20 {
+                edge + 10
+            } else {
+                // No margin to speak of: it goes at the end of the heading's
+                // own line, unless the heading runs that far itself.
+                let mut end = at;
+                end.forward_to_line_end();
+                let last = self.view.iter_location(&end);
+                let (reach, _) =
+                    self.view.buffer_to_window_coords(gtk::TextWindowType::Widget, last.x(), last.y());
+                if last.y() != spot.y() || reach + 12 > edge - wide {
+                    continue;
+                }
+                edge - wide
+            };
+            cr.set_source_rgba(colour.red() as f64, colour.green() as f64, colour.blue() as f64, 0.5);
+            cr.move_to(x as f64, y as f64 + (spot.height() - high) as f64 / 2.0);
+            pangocairo::functions::show_layout(cr, &layout);
+        }
+    }
+
     fn draw_gutter(&self, area: &gtk::DrawingArea, cr: &gtk4::cairo::Context) {
         if self.writing.get() {
-            return;
+            return self.draw_section_words(area, cr);
         }
         let collapsed = self.dstate.borrow().collapsed.clone();
         let colour = area.color();
@@ -5070,6 +5253,12 @@ impl App {
         let insert = buffer.iter_at_mark(&buffer.get_insert());
         let caret =
             (!buffer.has_selection()).then(|| (insert.line() as usize, insert.line_offset() as usize));
+        // Grammar is read a little at each pass, so that a long sermon newly
+        // opened does not hold the window still while all of it is read.
+        let began = std::time::Instant::now();
+        let grammar = self.grammar_on.get();
+        let ready = grammar && self.grammar.ready();
+        let mut unread = grammar && !ready;
         let (start, end) = buffer.bounds();
         buffer.remove_all_tags(&start, &end);
         let character = self.view.create_pango_layout(Some("0")).pixel_size().0.max(1);
@@ -5150,9 +5339,29 @@ impl App {
                     }
                 }
             }
+            if line.prose && ready {
+                let found = match self.grammar.known(raw) {
+                    Some(found) => Some(found),
+                    None if began.elapsed() < GRAMMAR_AT_ONCE => Some(self.grammar.check(raw)),
+                    None => None,
+                };
+                match found {
+                    Some(found) => {
+                        for finding in found.iter() {
+                            buffer.apply_tag_by_name("grammar", &at(finding.from), &at(finding.to));
+                        }
+                    }
+                    None => unread = true,
+                }
+            }
+        }
+        if unread {
+            self.dirty_style.set(true);
         }
         self.loading.set(was);
         self.show_word_count(crate::writer::word_count(&text));
+        *self.section_words.borrow_mut() = crate::writer::section_counts(&text);
+        self.queue_gutter();
     }
 
     /// Say how long the sermon is, and how far towards the length set for it.
@@ -5270,7 +5479,7 @@ impl App {
                 }
             }
             gdk::Key::y | gdk::Key::Y if ctrl => self.redo(),
-            gdk::Key::F7 => self.show_spelling(),
+            gdk::Key::F7 => self.show_remark(),
             gdk::Key::a | gdk::Key::A if ctrl && shift => self.annotate_selection(),
             _ => return glib::Propagation::Proceed,
         }
@@ -7320,6 +7529,7 @@ kept, so neither is lost.",
             last_file: self.path.borrow().clone(),
             recent: self.recent.borrow().clone(),
             write_size: Some(self.write_size.get()),
+            grammar: Some(self.grammar_on.get()),
             write_width: WRITE_COLUMNS
                 .iter()
                 .find(|(_, _, wide)| *wide == self.write_column.get())

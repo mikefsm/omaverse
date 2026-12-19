@@ -914,35 +914,90 @@ pub fn link(text: &str, start: usize, end: usize) -> Edit {
     Edit { from: start, to: end, text: format!("[{selected}](url)"), select: (url, url + 3) }
 }
 
+/// A line with each `--` made the dash it was typed for. Two hyphens and no
+/// more: a row of three or more is a rule, or something else, and is left.
+pub fn dashes(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut n = 0;
+    while n < chars.len() {
+        let run = chars[n..].iter().take_while(|c| **c == '-').count();
+        match run {
+            0 => {
+                out.push(chars[n]);
+                n += 1;
+            }
+            2 => {
+                out.push('\u{2014}');
+                n += 2;
+            }
+            run => {
+                out.extend(std::iter::repeat_n('-', run));
+                n += run;
+            }
+        }
+    }
+    out
+}
+
 /// How many words there are to be said: the frontmatter is not among
 /// them, and neither are the headings, which are the page's signposts, nor
 /// the prompts, which are for the preacher alone.
 pub fn word_count(text: &str) -> usize {
+    counted(text).iter().map(|(_, words)| words).sum()
+}
+
+/// How many words are said under each heading, by the line the heading is
+/// on. What is under a heading runs to the next one of its own rank or
+/// above, so a point's count has its sub-points' within it.
+pub fn section_counts(text: &str) -> Vec<(usize, usize)> {
+    let lines = counted(text);
+    let mut found = Vec::new();
+    for (n, (rank, _)) in lines.iter().enumerate() {
+        let Some(rank) = rank else { continue };
+        let words = lines[n + 1..]
+            .iter()
+            .take_while(|(other, _)| other.is_none_or(|other| other > *rank))
+            .map(|(_, words)| words)
+            .sum();
+        found.push((n, words));
+    }
+    found
+}
+
+/// Each line as the count has it: a heading's rank if it is one, and
+/// otherwise the words on it that are said.
+fn counted(text: &str) -> Vec<(Option<usize>, usize)> {
     let mut in_front = text.lines().next().is_some_and(|l| l.trim_end() == "---");
-    let mut count = 0;
+    let mut out = Vec::new();
     let prompted = prompts(text);
     for (n, line) in text.lines().enumerate() {
         if prompted[n] || is_note(line) {
+            out.push((None, 0));
             continue;
         }
         if in_front {
             if n > 0 && line.trim_end() == "---" {
                 in_front = false;
             }
+            out.push((None, 0));
             continue;
         }
         let hashes = line.chars().take_while(|c| *c == '#').count();
         if (1..=6).contains(&hashes) && line.chars().nth(hashes).is_none_or(char::is_whitespace) {
+            out.push((Some(hashes), 0));
             continue;
         }
-        count += without_calls(line).split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+        let words =
+            without_calls(line).split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+        out.push((None, words));
     }
-    count
+    out
 }
 
 /// Is this line a footnote, as it is written at the foot of the file:
 /// `[^n1]: where the words are from`? A footnote is read and not said.
-fn is_note(line: &str) -> bool {
+pub(crate) fn is_note(line: &str) -> bool {
     line.trim_start().strip_prefix("[^").and_then(|rest| rest.split_once("]:")).is_some_and(|(id, _)| {
         !id.is_empty() && !id.contains(char::is_whitespace)
     })
@@ -1259,6 +1314,12 @@ mod tests {
     }
 
     #[test]
+    fn two_hyphens_are_a_dash_and_no_other_number_is() {
+        assert_eq!(dashes("my heir.\" -- Gen. 15:3"), "my heir.\" \u{2014} Gen. 15:3");
+        assert_eq!(dashes("word--word, well-known, ---, a - b"), "word\u{2014}word, well-known, ---, a - b");
+    }
+
+    #[test]
     fn a_prompt_is_marked_and_is_not_counted() {
         let text = "Said aloud here.\n\n> [!prompt] Pause. Let it sit.\n> Then go on.\n\n> A quotation, which is said.\n";
         assert_eq!(prompts(text), [false, false, true, true, false, false]);
@@ -1384,5 +1445,11 @@ mod tests {
             [("1:1".to_string(), "In beginning".to_string()), ("1:2".to_string(), "·".to_string())]
         );
         assert_eq!(verses(&sheet, false)[0].1, "Ἐν ἀρχῇ");
+    }
+    #[test]
+    fn a_heading_is_given_the_words_under_it_and_under_its_own() {
+        let text = "# Title\n\none two\n\n## First\n\nthree four five\n\n### Within\n\nsix\n\n> [!prompt] pause here\n\n## Second\n\nseven eight[^n1]\n\n[^n1]: not said at all\n";
+        assert_eq!(section_counts(text), [(0, 8), (4, 4), (8, 1), (14, 2)]);
+        assert_eq!(word_count(text), 8);
     }
 }

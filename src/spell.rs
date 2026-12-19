@@ -60,16 +60,26 @@ pub fn words(line: &str) -> Vec<(usize, usize)> {
             i += 1;
             continue;
         }
-        let start = i;
+        let mut start = i;
         while i < chars.len() && is_word_char(chars[i]) {
             i += 1;
         }
-        let word: String = chars[start..i].iter().collect();
+        // A mark at either end of a word is a quotation mark and not an
+        // apostrophe: `'This` opens a quotation, and the word is `This`.
+        let mark = |c: char| c == '\'' || c == '\u{2019}';
+        let mut end = i;
+        while start < end && mark(chars[start]) {
+            start += 1;
+        }
+        while end > start && mark(chars[end - 1]) {
+            end -= 1;
+        }
+        let word: String = chars[start..end].iter().collect();
         let skip = word.chars().any(|c| c.is_ascii_digit())
             || word.chars().all(|c| !c.is_alphabetic())
             || word.len() < 2;
         if !skip {
-            out.push((start, i));
+            out.push((start, end));
         }
     }
     out
@@ -100,6 +110,12 @@ mod tests {
     fn apostrophes_stay_inside_a_word() {
         assert_eq!(picked("God's own people"), ["God's", "own", "people"]);
         assert_eq!(picked("God\u{2019}s own"), ["God\u{2019}s", "own"]);
+    }
+
+    #[test]
+    fn a_quotation_mark_is_not_part_of_the_word_it_is_beside() {
+        assert_eq!(picked("said, 'This man shall not be your heir.' Then"), ["said", "This", "man", "shall", "not", "be", "your", "heir", "Then"]);
+        assert_eq!(picked("\u{2018}So shall\u{2019} the disciples' own"), ["So", "shall", "the", "disciples", "own"]);
     }
 
     #[test]

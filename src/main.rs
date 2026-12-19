@@ -26,6 +26,7 @@ mod stepper;
 mod wordgrid;
 mod wordout;
 mod quotes;
+mod grammar;
 mod writer;
 mod theme;
 

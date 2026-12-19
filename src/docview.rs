@@ -352,6 +352,14 @@ pub fn install_tags(buffer: &gtk::TextBuffer) {
         .build();
     table.add(&bad);
 
+    // Grammar: the same squiggle in blue, so the two are told apart.
+    let amiss = gtk::TextTag::builder()
+        .name("grammar")
+        .underline(gtk4::pango::Underline::Error)
+        .underline_rgba(&gtk4::gdk::RGBA::new(0.2, 0.5, 0.95, 1.0))
+        .build();
+    table.add(&amiss);
+
     // Note definitions: present, but clearly apparatus.
     let notedef = gtk::TextTag::builder()
         .name("notedef")
