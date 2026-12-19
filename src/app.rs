@@ -160,6 +160,10 @@ pub struct App {
     stepper: Stepper,
     /// Set while a text is being fetched for reading, so it is asked for once.
     fetching: Cell<bool>,
+    fetch_queue: RefCell<Vec<source::Corpus>>,
+    /// Set while what is being fetched was not asked for, so that failing
+    /// says nothing.
+    fetch_quiet: Cell<bool>,
     reader: crate::reader::Reader,
     planner: crate::planner::Planner,
     sheet: RefCell<Option<Interlinear>>,
@@ -527,6 +531,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         grid,
         stepper,
         fetching: Cell::new(false),
+        fetch_queue: RefCell::new(Vec::new()),
+        fetch_quiet: Cell::new(false),
         reader,
         planner,
         sheet: RefCell::new(None),
@@ -1203,6 +1209,11 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     app.refresh_library();
     if let Some(p) = cli.or(wstate.last_file).filter(|p| p.exists()) {
         app.open(&p);
+    }
+    {
+        // Once the window is up, so that nothing waits on it.
+        let a = app.clone();
+        glib::timeout_add_local_once(Duration::from_millis(800), move || a.fetch_texts_at_start());
     }
     app
 }
@@ -3560,6 +3571,12 @@ impl App {
             build();
             return;
         }
+        if self.fetching.get() {
+            // The texts are on their way already; two fetches of one file
+            // would write over each other.
+            self.toasts.add_toast(adw::Toast::new("The texts are still being fetched — try again in a moment"));
+            return;
+        }
 
         let fetching = adw::Toast::new(&format!(
             "Fetching the {} ({} MB) — this happens once",
@@ -4381,20 +4398,85 @@ impl App {
         self.window.set_title(Some(&format!("{title} — Omaverse")));
     }
 
+    /// Fetch the texts that are not on this machine, when the program is
+    /// opened: the Greek New Testament and the Hebrew Bible without asking,
+    /// since they are free to all, and the Septuagint only once its terms
+    /// have been shown and agreed to.
+    fn fetch_texts_at_start(self: &Rc<Self>) {
+        use source::Corpus;
+        let free: Vec<Corpus> =
+            [Corpus::GreekNt, Corpus::Hebrew].into_iter().filter(|c| !c.missing().is_empty()).collect();
+        if !free.is_empty() {
+            self.fetch_quiet.set(true);
+            for corpus in free {
+                self.fetch_corpus(corpus);
+            }
+        }
+        let missing = Corpus::Septuagint.missing();
+        if missing.is_empty() || source::septuagint_asked() {
+            return;
+        }
+        let megabytes: u32 = missing.iter().map(|p| p.megabytes).sum();
+        let dlg = adw::AlertDialog::new(
+            Some("Fetch the Septuagint too?"),
+            Some(&format!(
+                "The Greek New Testament and the Hebrew Bible are being fetched for reading and for \
+                 interlinears. The Septuagint ({megabytes} MB) is Rahlfs' text with the CATSS morphology, \
+                 which is for study and not for commerce, and whose terms ask each user to send CCAT a \
+                 user declaration.\n\nIt can also be fetched later, from the reader."
+            )),
+        );
+        dlg.add_response("later", "Not now");
+        dlg.add_response("fetch", "Fetch it");
+        dlg.set_response_appearance("fetch", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("fetch"));
+        dlg.set_close_response("later");
+        let me = self.clone();
+        dlg.connect_response(None, move |_, response| {
+            source::set_septuagint_asked();
+            if response == "fetch" {
+                me.fetch_corpus(Corpus::Septuagint);
+            }
+        });
+        dlg.present(Some(&self.window));
+    }
+
     /// Fetch whatever of a text is not here yet, a file at a time, and then
-    /// show again whatever was waiting for it.
+    /// show again whatever was waiting for it. One asked for while another
+    /// is coming waits its turn.
     fn fetch_corpus(self: &Rc<Self>, corpus: source::Corpus) {
+        if self.fetching.get() {
+            // One at a time: this one waits its turn.
+            if !self.fetch_queue.borrow().contains(&corpus) {
+                self.fetch_queue.borrow_mut().push(corpus);
+            }
+            return;
+        }
         let Some(part) = corpus.missing().into_iter().next() else {
-            self.reader.refresh();
-            self.planner.refresh();
-            if self.stack.visible_child_name().as_deref() == Some("reader") {
+            // Reading it wants its index, which takes a moment to make: make
+            // it now and out of the way, not when the reader is first opened.
+            std::thread::spawn(move || {
+                let _ = corpus.index();
+            });
+            let showing = self.stack.visible_child_name();
+            if matches!(showing.as_deref(), Some("reader") | Some("plan")) {
+                self.reader.refresh();
+                self.planner.refresh();
+            }
+            if showing.as_deref() == Some("reader") {
                 self.wtitle.set_title(&self.reader.title());
+            }
+            let next = {
+                let mut queue = self.fetch_queue.borrow_mut();
+                (!queue.is_empty()).then(|| queue.remove(0))
+            };
+            match next {
+                Some(next) => self.fetch_corpus(next),
+                None => self.fetch_quiet.set(false),
             }
             return;
         };
-        if self.fetching.replace(true) {
-            return;
-        }
+        self.fetching.set(true);
         let fetching = adw::Toast::new(&format!(
             "Fetching the {} ({} MB) — this happens once",
             part.describe(),
@@ -4410,7 +4492,12 @@ impl App {
                 part.discard();
                 fetching.dismiss();
                 me.fetching.set(false);
-                me.toasts.add_toast(adw::Toast::new("Could not fetch the text — check the connection"));
+                me.fetch_queue.borrow_mut().clear();
+                // Fetching that was not asked for fails without a word, and
+                // is tried again the next time the program is opened.
+                if !me.fetch_quiet.replace(false) {
+                    me.toasts.add_toast(adw::Toast::new("Could not fetch the text — check the connection"));
+                }
             }
         };
         if let Some(dir) = part.local().parent() {

@@ -389,6 +389,17 @@ impl Index {
     }
 }
 
+/// Whether it has been asked, on this machine, if the Septuagint is wanted.
+/// It is asked once: its terms are not everyone's to accept unseen.
+pub fn septuagint_asked() -> bool {
+    texts_dir().join("septuagint.asked").exists()
+}
+
+pub fn set_septuagint_asked() {
+    let _ = std::fs::create_dir_all(texts_dir());
+    let _ = std::fs::write(texts_dir().join("septuagint.asked"), "");
+}
+
 impl Corpus {
     pub fn all() -> [Corpus; 3] {
         [Corpus::GreekNt, Corpus::Hebrew, Corpus::Septuagint]

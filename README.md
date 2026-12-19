@@ -411,7 +411,11 @@ not the calendar: a pace only says how long the rest will take, nothing is
 ever overdue, and changing the pace does not move your place. *Take back the
 last sitting* undoes a finish; *Move my place to* jumps to a passage.
 
-The texts are the same ones interlinears are filled from, fetched once.
+The texts are the same ones interlinears are filled from. The Greek New
+Testament and the Hebrew Bible are fetched in the background the first time
+the program is opened, about 100 MB; the Septuagint is asked about once,
+since its terms are for study and not commerce. Offline, it tries again the
+next time, and the reader has a button to fetch a text that is missing.
 Reading is kept in `.omaverse` in your Library folder, so it travels with
 your documents: `plan.toml`, `known.tsv` (a grade for each form), and
 `events.tsv`, a line for every lookup and grade, kept for the statistics
