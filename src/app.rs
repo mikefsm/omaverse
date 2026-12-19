@@ -122,6 +122,11 @@ button.oma-chip-pick { padding: 5px 14px; min-height: 34px; min-width: 0; font-w
 .oma-read-word { font-size: 20pt; font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; }
 .oma-read-gloss { font-size: 12pt; }
 .oma-zoom { background: @window_bg_color; border-radius: 8px; opacity: 0.92; }
+.oma-kinds { padding: 4px 0 0 0; }
+.oma-kinds-title { font-size: 0.72em; font-weight: 700; opacity: 0.55; }
+button.oma-kind { min-height: 0; min-width: 0; padding: 3px 5px 2px 5px; }
+.oma-kind-name { font-size: 0.68em; }
+.oma-kinds flowboxchild { padding: 0; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }
 .oma-passage { font-weight: 600; }

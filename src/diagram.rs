@@ -35,94 +35,335 @@ pub enum Stroke {
     Dotted,
 }
 
-/// The standard strokes, offered as a palette. Each one is only a starting
-/// shape: once placed, both ends can be dragged anywhere.
+/// Which of the two books a line type is drawn from.
+///
+/// The types and what they are called follow Thomas Schreiner's chapter on
+/// diagramming Greek in *Interpreting the Pauline Epistles*, and Phillip
+/// Marshall's notes for Hebrew on Kantenwein's *Diagrammatical Analysis*.
+/// They agree on the frame of a clause and differ in what hangs from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Both,
+    Greek,
+    Hebrew,
+}
+
+impl Source {
+    pub fn all() -> [Source; 3] {
+        [Source::Both, Source::Greek, Source::Hebrew]
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Source::Both => "In both",
+            Source::Greek => "Greek, after Schreiner",
+            Source::Hebrew => "Hebrew, after Marshall",
+        }
+    }
+}
+
+/// One stroke of a line type: where it runs from the point the type is
+/// dropped at, how it is drawn, and which earlier stroke holds it — that
+/// stroke's place in the list, how far along it, and how far along this one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    pub at: (f64, f64, f64, f64),
+    pub stroke: Stroke,
+    pub held: Option<(usize, f64, f64)>,
+}
+
+/// The line types, offered as a palette. Each is only a starting shape: once
+/// placed, every stroke of it can be dragged and its ends pulled anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
     /// The horizontal line a clause sits on.
     Base,
-    /// The full vertical between subject and predicate, crossing the base.
+    /// The full vertical between subject and verb, crossing the base.
     Divider,
-    /// The shorter vertical before a direct object, which rests on the base
+    /// The shorter vertical before a direct object, which stands on the base
     /// without crossing it.
     Stop,
-    /// The backslash before a predicate noun or adjective, leaning back toward
-    /// the subject.
+    /// The line before a predicate nominative, sloping back toward a
+    /// subject on its left.
     Lean,
-    /// The slant a modifier hangs on.
-    Slant,
-    /// The short upright that lifts a participle or infinitive off its line.
-    Riser,
-    /// The broken upright joining compound elements, carrying the conjunction.
+    /// What lifts a clause, participle or infinitive off the line.
+    Stilts,
+    /// The straight broken line joining compound parts.
     DottedDrop,
-    /// The broken slant joining a subordinate clause to the word it modifies.
-    DottedSlant,
+    /// A slant a modifier is written along.
+    Slant,
+
+    TwoSubjects,
+    TwoObjects,
+    Appositive,
+    Diagonal,
+    Vertical,
+    Absolute,
+    Subordinate,
+    Relative,
+    SubjectAccusative,
+    Vocative,
+    Coordinating,
+
+    BrokenJagged,
+    LeanHebrew,
+    IndirectObject,
+    Phrase,
+    Step,
+    Omitted,
+    PrepMark,
+    SuffixMark,
 }
 
 impl Preset {
+    /// What it is called under its button.
     pub fn label(self) -> &'static str {
         match self {
-            Preset::Base => "Baseline",
-            Preset::Divider => "Subject divider",
-            Preset::Stop => "Object stop",
-            Preset::Lean => "Complement lean",
-            Preset::Slant => "Modifier slant",
-            Preset::Riser => "Verbal riser",
-            Preset::DottedDrop => "Conjunction",
-            Preset::DottedSlant => "Clause link",
+            Preset::Base => "Base line",
+            Preset::Divider => "Subject | verb",
+            Preset::Stop => "Direct object",
+            Preset::Lean => "Predicate",
+            Preset::Stilts => "Stilts",
+            Preset::DottedDrop => "Straight broken",
+            Preset::Slant => "Slant",
+            Preset::TwoSubjects => "Two subjects",
+            Preset::TwoObjects => "Two objects",
+            Preset::Appositive => "Appositive",
+            Preset::Diagonal => "Diagonal",
+            Preset::Vertical => "Adverbial",
+            Preset::Absolute => "Genitive absolute",
+            Preset::Subordinate => "Subordinate clause",
+            Preset::Relative => "Relative clause",
+            Preset::SubjectAccusative => "Subject accusative",
+            Preset::Vocative => "Vocative",
+            Preset::Coordinating => "Coordinating",
+            Preset::BrokenJagged => "Jagged broken",
+            Preset::LeanHebrew => "Predicate",
+            Preset::IndirectObject => "Indirect object",
+            Preset::Phrase => "Prepositional phrase",
+            Preset::Step => "Construct",
+            Preset::Omitted => "Omitted",
+            Preset::PrepMark => "Preposition",
+            Preset::SuffixMark => "Suffix",
         }
     }
 
-    /// What the stroke is for, said the way a grammar book would.
+    /// What it is for, as the book it comes from has it.
     pub fn hint(self) -> &'static str {
         match self {
-            Preset::Base => "The line a clause sits on: subject, verb, and object along it",
-            Preset::Divider => "Crosses the baseline between the subject and the verb",
-            Preset::Stop => "Stands on the baseline before a direct object, without crossing it",
-            Preset::Lean => "Leans back toward the subject before a predicate noun or adjective",
-            Preset::Slant => "Hangs below a word to carry an adjective, adverb, or article",
-            Preset::Riser => "Lifts a participle or infinitive up off its line",
-            Preset::DottedDrop => "Joins compound parts, with the conjunction written along it",
-            Preset::DottedSlant => {
-                "Joins a subordinate clause to the word it modifies, with the \
-                 relative or subordinating word along it"
+            Preset::Base => "The horizontal line the subject and its verb are placed on",
+            Preset::Divider => "A vertical line through the horizontal, separating the subject and the verb",
+            Preset::Stop => "A vertical line above the horizontal, separating the verb and its direct object",
+            Preset::Lean => {
+                "A line sloping back toward the subject, before a predicate nominative or \
+                 adjective; and before a predicate accusative, sloping toward its object"
             }
+            Preset::Stilts => {
+                "Lifts a clause off the line. Schreiner: subject and object clauses, \
+                 complementary infinitives, supplementary participles. Marshall: participles \
+                 used as nouns or adjectives, relative clauses, clauses used as nouns, direct speech"
+            }
+            Preset::DottedDrop => {
+                "A straight broken line. Marshall: joins compound clauses at their beginning, \
+                 with the conjunction on it. Schreiner: between compound parts"
+            }
+            Preset::Slant => "In neither book: a single slant with the modifier written along it",
+            Preset::TwoSubjects => "Two subjects, or any two parts, coming together into one line, the conjunction between",
+            Preset::TwoObjects => {
+                "One line parting into two: an object of person and an object of thing, \
+                 two verbs, or the two sides of a μέν–δέ construction"
+            }
+            Preset::Appositive => "The equal sign, between a word and what stands in apposition to it",
+            Preset::Diagonal => {
+                "A diagonal line under the word modified: a dative or indirect object, a genitive, \
+                 a prepositional phrase, an attributive adjective or participle, an infinitive that modifies"
+            }
+            Preset::Vertical => {
+                "A vertical line under the main verb: an adverbial participle, or an infinitive \
+                 of purpose, result or time"
+            }
+            Preset::Absolute => "A vertical dashed line under the main verb, for a genitive absolute",
+            Preset::Subordinate => {
+                "A diagonal under the main verb, the conjunction beside it: causal, result, purpose, \
+                 temporal, locative, comparative and conditional clauses, and a clause that explains a word"
+            }
+            Preset::Relative => "A dashed line drawn from a relative clause up to its antecedent",
+            Preset::SubjectAccusative => {
+                "Double lines, between the subject accusative of an infinitive and the infinitive"
+            }
+            Preset::Vocative => "A line of its own, disconnected from the main lines, for a vocative or exclamation",
+            Preset::Coordinating => "A short line above and before the main clause, for a coordinating conjunction",
+            Preset::BrokenJagged => {
+                "A jagged broken line, joining a subordinate clause to the verb it depends on, \
+                 with the conjunction on it"
+            }
+            Preset::LeanHebrew => "The predicate's line in Hebrew order, sloping toward a subject on its right",
+            Preset::IndirectObject => {
+                "On the base line, slanting away from the verb, in Hebrew order; \
+                 pull an end across for Greek order"
+            }
+            Preset::Phrase => "A step under the word modified, in Hebrew order: the preposition, a stop, and its object",
+            Preset::Step => "A further step down, for the next word of a construct chain",
+            Preset::Omitted => "An x, where something is implied and left unstated",
+            Preset::PrepMark => "Marks the preposition's place when the preposition cannot be separated from its word",
+            Preset::SuffixMark => "Marks the place of a suffix that cannot be separated from its word",
         }
     }
 
-    pub fn stroke(self) -> Stroke {
+    pub fn source(self) -> Source {
         match self {
-            Preset::DottedDrop | Preset::DottedSlant => Stroke::Dotted,
-            _ => Stroke::Solid,
+            Preset::Base
+            | Preset::Divider
+            | Preset::Stop
+            | Preset::Lean
+            | Preset::Stilts
+            | Preset::DottedDrop
+            | Preset::Slant => Source::Both,
+            Preset::TwoSubjects
+            | Preset::TwoObjects
+            | Preset::Appositive
+            | Preset::Diagonal
+            | Preset::Vertical
+            | Preset::Absolute
+            | Preset::Subordinate
+            | Preset::Relative
+            | Preset::SubjectAccusative
+            | Preset::Vocative
+            | Preset::Coordinating => Source::Greek,
+            Preset::BrokenJagged
+            | Preset::LeanHebrew
+            | Preset::IndirectObject
+            | Preset::Phrase
+            | Preset::Step
+            | Preset::Omitted
+            | Preset::PrepMark
+            | Preset::SuffixMark => Source::Hebrew,
         }
     }
 
-    /// The shape, as offsets from the point it is dropped at.
-    pub fn offsets(self) -> (f64, f64, f64, f64) {
+    /// What is written, for the types that are a sign and not a stroke.
+    pub fn mark(self) -> Option<&'static str> {
         match self {
-            Preset::Base => (-90.0, 0.0, 90.0, 0.0),
-            Preset::Divider => (0.0, -26.0, 0.0, 16.0),
-            Preset::Stop => (0.0, -26.0, 0.0, 0.0),
+            Preset::Appositive => Some("="),
+            Preset::SubjectAccusative => Some("‖"),
+            Preset::Omitted => Some("x"),
+            Preset::PrepMark => Some("[prep]"),
+            Preset::SuffixMark => Some("[sfx]"),
+            _ => None,
+        }
+    }
+
+    /// Whether it is understood against a base line, which its button shows.
+    pub fn on_base(self) -> bool {
+        !matches!(
+            self,
+            Preset::Base | Preset::Vocative | Preset::Coordinating | Preset::TwoSubjects | Preset::TwoObjects
+        ) && self.mark().is_none()
+    }
+
+    /// The strokes it is made of, the first of which carries the rest.
+    pub fn parts(self) -> Vec<Part> {
+        let solid = |at| Part { at, stroke: Stroke::Solid, held: None };
+        let dotted = |at| Part { at, stroke: Stroke::Dotted, held: None };
+        let on = |part: Part, host: usize, t: f64, s: f64| Part { held: Some((host, t, s)), ..part };
+        match self {
+            Preset::Base => vec![solid((-90.0, 0.0, 90.0, 0.0))],
+            Preset::Divider => vec![solid((0.0, -26.0, 0.0, 16.0))],
+            Preset::Stop => vec![solid((0.0, -26.0, 0.0, 0.0))],
             // Up and to the left: back toward the subject.
-            Preset::Lean => (8.0, 0.0, -8.0, -26.0),
-            Preset::Slant => (0.0, 0.0, 24.0, 36.0),
-            Preset::Riser => (0.0, 0.0, 0.0, -26.0),
-            Preset::DottedDrop => (0.0, -30.0, 0.0, 30.0),
-            Preset::DottedSlant => (0.0, 0.0, 28.0, 44.0),
+            Preset::Lean | Preset::IndirectObject => vec![solid((8.0, 0.0, -8.0, -26.0))],
+            Preset::LeanHebrew => vec![solid((-8.0, 0.0, 8.0, -26.0))],
+            Preset::Stilts => vec![
+                solid((0.0, 0.0, 0.0, -40.0)),
+                on(solid((0.0, -10.0, -6.0, 0.0)), 0, 0.25, 0.0),
+                on(solid((0.0, -10.0, 6.0, 0.0)), 0, 0.25, 0.0),
+            ],
+            Preset::DottedDrop => vec![dotted((0.0, -30.0, 0.0, 30.0))],
+            Preset::Slant => vec![solid((0.0, 0.0, 24.0, 36.0))],
+            Preset::TwoSubjects => vec![
+                solid((-26.0, -22.0, 0.0, 0.0)),
+                on(solid((-26.0, 22.0, 0.0, 0.0)), 0, 1.0, 1.0),
+                on(solid((-96.0, -22.0, -26.0, -22.0)), 0, 0.0, 1.0),
+                on(solid((-96.0, 22.0, -26.0, 22.0)), 1, 0.0, 1.0),
+            ],
+            Preset::TwoObjects => vec![
+                solid((0.0, 0.0, 26.0, -22.0)),
+                on(solid((0.0, 0.0, 26.0, 22.0)), 0, 0.0, 0.0),
+                on(solid((26.0, -22.0, 96.0, -22.0)), 0, 1.0, 0.0),
+                on(solid((26.0, 22.0, 96.0, 22.0)), 1, 1.0, 0.0),
+            ],
+            Preset::Diagonal => {
+                vec![solid((10.0, 0.0, 0.0, 24.0)), on(solid((0.0, 24.0, 84.0, 24.0)), 0, 1.0, 0.0)]
+            }
+            Preset::Vertical => {
+                vec![solid((0.0, 0.0, 0.0, 30.0)), on(solid((0.0, 30.0, 90.0, 30.0)), 0, 1.0, 0.0)]
+            }
+            Preset::Absolute => {
+                vec![dotted((0.0, 0.0, 0.0, 34.0)), on(solid((0.0, 34.0, 110.0, 34.0)), 0, 1.0, 0.0)]
+            }
+            Preset::Subordinate => {
+                vec![solid((22.0, 0.0, 0.0, 46.0)), on(solid((0.0, 46.0, 120.0, 46.0)), 0, 1.0, 0.0)]
+            }
+            Preset::Relative => vec![dotted((0.0, 0.0, 34.0, 40.0))],
+            Preset::Vocative => vec![solid((-34.0, 0.0, 34.0, 0.0))],
+            Preset::Coordinating => vec![solid((-16.0, 0.0, 16.0, 0.0))],
+            Preset::BrokenJagged => vec![
+                dotted((0.0, 0.0, 0.0, 18.0)),
+                on(dotted((0.0, 18.0, -24.0, 18.0)), 0, 1.0, 0.0),
+                on(dotted((-24.0, 18.0, -24.0, 36.0)), 1, 1.0, 0.0),
+            ],
+            // Hebrew is read from the right, so what hangs runs leftward.
+            Preset::Phrase => vec![
+                solid((0.0, 0.0, 0.0, 26.0)),
+                on(solid((0.0, 26.0, -110.0, 26.0)), 0, 1.0, 0.0),
+                on(solid((-44.0, 8.0, -44.0, 26.0)), 1, 0.4, 1.0),
+            ],
+            Preset::Step => {
+                vec![solid((0.0, 0.0, 0.0, 22.0)), on(solid((0.0, 22.0, -70.0, 22.0)), 0, 1.0, 0.0)]
+            }
+            Preset::Appositive
+            | Preset::SubjectAccusative
+            | Preset::Omitted
+            | Preset::PrepMark
+            | Preset::SuffixMark => Vec::new(),
         }
     }
 
-    /// Every preset, in the order they are offered.
-    pub fn all() -> [Preset; 8] {
+    /// The first stroke's shape, as offsets from the point it is dropped at.
+    #[cfg(test)]
+    pub fn offsets(self) -> (f64, f64, f64, f64) {
+        self.parts().first().map_or((0.0, 0.0, 0.0, 0.0), |part| part.at)
+    }
+
+    /// Every line type, in the order they are offered.
+    pub fn all() -> [Preset; 26] {
         [
             Preset::Base,
             Preset::Divider,
             Preset::Stop,
             Preset::Lean,
-            Preset::Slant,
-            Preset::Riser,
+            Preset::Stilts,
             Preset::DottedDrop,
-            Preset::DottedSlant,
+            Preset::Slant,
+            Preset::TwoSubjects,
+            Preset::TwoObjects,
+            Preset::Appositive,
+            Preset::Diagonal,
+            Preset::Vertical,
+            Preset::Absolute,
+            Preset::Subordinate,
+            Preset::Relative,
+            Preset::SubjectAccusative,
+            Preset::Vocative,
+            Preset::Coordinating,
+            Preset::BrokenJagged,
+            Preset::LeanHebrew,
+            Preset::IndirectObject,
+            Preset::Phrase,
+            Preset::Step,
+            Preset::Omitted,
+            Preset::PrepMark,
+            Preset::SuffixMark,
         ]
     }
 }
@@ -396,20 +637,33 @@ impl Diagram {
         id
     }
 
-    pub fn add_line(&mut self, preset: Preset, x: f64, y: f64) -> String {
-        let (dx1, dy1, dx2, dy2) = preset.offsets();
-        let id = self.fresh_id();
-        self.lines.push(Line {
-            id: id.clone(),
-            x1: x + dx1,
-            y1: y + dy1,
-            x2: x + dx2,
-            y2: y + dy2,
-            stroke: preset.stroke(),
-            joint: None,
-        });
+    /// Put a line type down at a point: every stroke of it, each held to
+    /// the one that carries it, so that moving the first moves them all.
+    /// Returns the first, or nothing for a type that is a sign and has no
+    /// strokes.
+    pub fn add_shape(&mut self, preset: Preset, x: f64, y: f64) -> Option<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for part in preset.parts() {
+            let (dx1, dy1, dx2, dy2) = part.at;
+            let id = self.fresh_id();
+            self.lines.push(Line {
+                id: id.clone(),
+                x1: x + dx1,
+                y1: y + dy1,
+                x2: x + dx2,
+                y2: y + dy2,
+                stroke: part.stroke,
+                joint: part.held.map(|(host, t, s)| Joint { host: ids[host].clone(), t, s }),
+            });
+            ids.push(id);
+        }
         self.tidy();
-        id
+        ids.into_iter().next()
+    }
+
+    /// Put down a line type that has strokes, and say which is its first.
+    pub fn add_line(&mut self, preset: Preset, x: f64, y: f64) -> String {
+        self.add_shape(preset, x, y).expect("a line type with strokes")
     }
 
     pub fn label(&self, id: &str) -> Option<&Label> {
@@ -1491,6 +1745,49 @@ mod tests {
 
         let id = d.add_line(Preset::DottedDrop, 50.0, 50.0);
         assert_eq!(d.line(&id).unwrap().stroke, Stroke::Dotted);
+    }
+
+    #[test]
+    fn every_stroke_of_a_shape_touches_the_one_that_holds_it() {
+        for preset in Preset::all() {
+            let mut d = Diagram::new("John 1:1");
+            let Some(first) = d.add_shape(preset, 300.0, 300.0) else {
+                assert!(preset.mark().is_some(), "{preset:?} is neither strokes nor a sign");
+                continue;
+            };
+            assert_eq!(d.lines.len(), preset.parts().len());
+            for line in &d.lines {
+                let Some(joint) = &line.joint else {
+                    assert_eq!(line.id, first, "only the first stroke of {preset:?} is free");
+                    continue;
+                };
+                let (hx, hy) = point_at(d.line(&joint.host).unwrap(), joint.t);
+                let (cx, cy) = point_at(line, joint.s);
+                assert!((hx - cx).abs() < 1e-9 && (hy - cy).abs() < 1e-9, "{preset:?} comes apart at {}", line.id);
+            }
+            // Moving the first stroke carries the whole shape.
+            assert_eq!(d.descendants(&first).len(), d.lines.len() - 1, "{preset:?}");
+            let before = d.clone();
+            d.reconcile();
+            assert_eq!(d, before, "{preset:?} is put down as its joints say");
+        }
+    }
+
+    #[test]
+    fn every_line_type_has_a_name_and_a_use() {
+        let all = Preset::all();
+        for (n, preset) in all.iter().enumerate() {
+            assert!(!preset.label().is_empty() && !preset.hint().is_empty());
+            assert!(!all[..n].contains(preset), "{preset:?} is offered twice");
+        }
+        // The same name may be used in two books, but not twice in one.
+        for source in Source::all() {
+            let names: Vec<&str> = all.iter().filter(|p| p.source() == source).map(|p| p.label()).collect();
+            let mut once = names.clone();
+            once.sort();
+            once.dedup();
+            assert_eq!(once.len(), names.len(), "{}", source.title());
+        }
     }
 
     #[test]

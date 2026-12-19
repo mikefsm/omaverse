@@ -133,13 +133,50 @@ impl Canvas {
         palette.set_margin_start(8);
         palette.set_margin_end(8);
 
+        // The line types, each under its name, a row to each book they
+        // are drawn from. Rows wrap, so they never say how wide the window
+        // must be.
+        let kinds = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        kinds.add_css_class("oma-kinds");
         let mut buttons = Vec::new();
-        for preset in Preset::all() {
-            let b = gtk::ToggleButton::new();
-            b.set_child(Some(&stroke_icon(preset)));
-            b.set_tooltip_text(Some(&format!("{}\n{}", preset.label(), preset.hint())));
-            palette.append(&b);
-            buttons.push((preset, b));
+        for source in crate::diagram::Source::all() {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.set_margin_start(8);
+            row.set_margin_end(8);
+            let title = gtk::Label::builder().label(source.title()).xalign(0.0).wrap(true).build();
+            title.add_css_class("oma-kinds-title");
+            title.set_size_request(78, -1);
+            title.set_valign(gtk::Align::Center);
+            row.append(&title);
+            let flow = gtk::FlowBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .homogeneous(false)
+                .row_spacing(0)
+                .column_spacing(0)
+                .max_children_per_line(26)
+                .hexpand(true)
+                .build();
+            for preset in Preset::all().into_iter().filter(|p| p.source() == source) {
+                let face = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                face.append(&stroke_icon(preset));
+                let name = gtk::Label::new(Some(preset.label()));
+                name.add_css_class("oma-kind-name");
+                face.append(&name);
+                let b = gtk::ToggleButton::new();
+                b.set_child(Some(&face));
+                b.add_css_class("flat");
+                b.add_css_class("oma-kind");
+                b.set_tooltip_text(Some(preset.hint()));
+                // A button in a row of them is not a thing to stop at on
+                // the way through with Tab.
+                let child = gtk::FlowBoxChild::new();
+                child.set_focusable(false);
+                child.set_child(Some(&b));
+                flow.append(&child);
+                buttons.push((preset, b));
+            }
+            row.append(&flow);
+            kinds.append(&row);
         }
         for (preset, button) in &buttons {
             let preset = *preset;
@@ -221,7 +258,7 @@ impl Canvas {
         resync.set_visible(false);
         palette.append(&resync);
 
-        let hint = gtk::Label::new(Some("Pick a stroke, then click where it goes"));
+        let hint = gtk::Label::new(Some("Pick a line type, then click where it goes"));
         hint.add_css_class("dim-label");
         hint.set_hexpand(true);
         hint.set_halign(gtk::Align::End);
@@ -259,6 +296,7 @@ impl Canvas {
         bank_scroll.add_css_class("oma-bank");
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&kinds);
         root.append(&palette_scroll);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(&over);
@@ -666,14 +704,24 @@ impl Canvas {
                     b.set_active(false);
                 }
                 c.checkpoint();
-                let id = {
-                    let mut held = c.doc.borrow_mut();
-                    let Some(d) = held.as_mut() else { return };
-                    d.add_line(preset, x, y)
-                };
-                // Carry on dragging it into place in the same gesture.
-                *c.drag.borrow_mut() = Drag::MoveLine { id: id.clone(), at: (x, y) };
-                *c.sel.borrow_mut() = Some(Sel::Line(id));
+                // A sign is written, and is a label like any other; the
+                // rest are strokes, the first of which carries the others.
+                // Either is dragged on into place in the same gesture.
+                let mut held = c.doc.borrow_mut();
+                let Some(d) = held.as_mut() else { return };
+                match preset.mark() {
+                    Some(sign) => {
+                        let id = d.add_free_label(sign, x, y);
+                        *c.drag.borrow_mut() = Drag::MoveLabel { id: id.clone(), at: (x, y) };
+                        *c.sel.borrow_mut() = Some(Sel::Label(id));
+                    }
+                    None => {
+                        let id = d.add_line(preset, x, y);
+                        *c.drag.borrow_mut() = Drag::MoveLine { id: id.clone(), at: (x, y) };
+                        *c.sel.borrow_mut() = Some(Sel::Line(id));
+                    }
+                }
+                drop(held);
                 c.changed();
                 return;
             }
@@ -1202,32 +1250,60 @@ fn word_layout(area: &gtk::DrawingArea, text: &str) -> pango::Layout {
 }
 
 fn stroke_icon(preset: Preset) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::builder().content_width(22).content_height(22).build();
+    let area = gtk::DrawingArea::builder().content_width(40).content_height(24).build();
+    area.set_halign(gtk::Align::Center);
     area.set_draw_func(move |a, cr, w, h| {
         let fg = a.color();
-        cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.9);
-        cr.set_line_width(1.6);
-        match preset.stroke() {
-            Stroke::Solid => cr.set_dash(&[], 0.0),
-            Stroke::Dotted => cr.set_dash(&[3.0, 3.0], 0.0),
-        }
-        let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-        let (x1, y1, x2, y2) = preset.offsets();
-        // The presets are drawn at full size; shrink them to the button.
-        let scale = 0.26;
-        cr.move_to(cx + x1 * scale, cy + y1 * scale);
-        cr.line_to(cx + x2 * scale, cy + y2 * scale);
-        let _ = cr.stroke();
-        if preset == Preset::Base {
+        let ink = |alpha: f64| cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, alpha);
+        let (w, h) = (w as f64, h as f64);
+        // A sign is written as it will be on the canvas.
+        if let Some(sign) = preset.mark() {
+            ink(0.9);
+            let layout = pangocairo::functions::create_layout(cr);
+            layout.set_text(sign);
+            let mut font = pango::FontDescription::new();
+            font.set_absolute_size(13.0 * pango::SCALE as f64);
+            layout.set_font_description(Some(&font));
+            let (tw, th) = layout.pixel_size();
+            cr.move_to((w - tw as f64) / 2.0, (h - th as f64) / 2.0);
+            pangocairo::functions::show_layout(cr, &layout);
             return;
         }
-        // Every stroke but the baseline is understood against one, so show it.
-        cr.set_dash(&[], 0.0);
-        cr.set_line_width(1.0);
-        cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.35);
-        cr.move_to(3.0, cy);
-        cr.line_to(w as f64 - 3.0, cy);
-        let _ = cr.stroke();
+        // The strokes are given at full size; fit them to the button, with
+        // where they were dropped kept in the picture, since that is where
+        // the base line they are understood against runs.
+        let parts = preset.parts();
+        let (mut left, mut top, mut right, mut bottom) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for part in &parts {
+            let (x1, y1, x2, y2) = part.at;
+            left = left.min(x1).min(x2);
+            right = right.max(x1).max(x2);
+            top = top.min(y1).min(y2);
+            bottom = bottom.max(y1).max(y2);
+        }
+        let room = 3.0;
+        let scale = ((w - 2.0 * room) / (right - left).max(1.0)).min((h - 2.0 * room) / (bottom - top).max(1.0)).min(0.5);
+        let (ox, oy) = (w / 2.0 - (left + right) / 2.0 * scale, h / 2.0 - (top + bottom) / 2.0 * scale);
+        if preset.on_base() {
+            cr.set_dash(&[], 0.0);
+            cr.set_line_width(1.0);
+            ink(0.3);
+            cr.move_to(room, oy);
+            cr.line_to(w - room, oy);
+            let _ = cr.stroke();
+        }
+        ink(0.9);
+        cr.set_line_width(1.5);
+        for part in &parts {
+            match part.stroke {
+                Stroke::Solid => cr.set_dash(&[], 0.0),
+                Stroke::Dotted => cr.set_dash(&[2.5, 2.5], 0.0),
+            }
+            let (x1, y1, x2, y2) = part.at;
+            cr.move_to(ox + x1 * scale, oy + y1 * scale);
+            cr.line_to(ox + x2 * scale, oy + y2 * scale);
+            let _ = cr.stroke();
+        }
     });
     area
 }

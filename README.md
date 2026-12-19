@@ -358,10 +358,31 @@ masc` — so there is no table to keep to hand.
 ### Diagrams
 
 **Diagram**, on a sheet, opens a canvas with the sheet's words waiting in a row
-along the bottom. Pick a stroke from the toolbar and click where it goes; drag a
-word onto a stroke and it is written along it. Pointing at a stroke's button
-says what it is for. The slant that carries a modifier — an article, an
-adjective, an adverb — is the fifth.
+along the bottom. Pick a line type from the toolbar and click where it goes; drag
+a word onto a stroke and it is written along it.
+
+The line types are named under their buttons, and pointing at one says what it
+is for. They are in three rows, by where they come from:
+
+- **In both** — the base line, the line between subject and verb, the line
+  before a direct object, the predicate's sloping line, stilts, the straight
+  broken line, and a plain slant.
+- **Greek, after Schreiner** (*Interpreting the Pauline Epistles*, ch. 5) — two
+  subjects and two objects, the appositive's equal sign, the diagonal for a
+  modifier, the vertical for an adverbial participle or infinitive, the dashed
+  vertical for a genitive absolute, the subordinate clause, the dashed line from
+  a relative clause to its antecedent, the double line for a subject accusative,
+  and the lines for a vocative and a coordinating conjunction.
+- **Hebrew, after Marshall** (his notes on Kantenwein's *Diagrammatical
+  Analysis*) — the jagged broken line, the predicate and indirect object in
+  Hebrew order, the step for a prepositional phrase and for a construct chain,
+  the x for something left unstated, and the marks for a preposition or suffix
+  that cannot be separated from its word.
+
+A type made of several strokes — stilts, a fork, a step — is put down whole and
+moves as one by its first stroke; each stroke of it can still be moved, resized,
+detached or removed on its own. The signs (=, ‖, x, [prep], [sfx]) are put down
+as labels.
 
 Pointing at a word, on the canvas or still waiting below it, shows its gloss,
 its parsing, and its dictionary form and verse. What you wrote under the word on
