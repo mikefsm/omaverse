@@ -270,7 +270,8 @@ On a Mac, `Cmd` does what `Ctrl` does here and for the other shortcuts.
 
 ### Interlinears
 
-`Ctrl+I`, or **New interlinear** in the + menu. Name the passage, choose Hebrew
+`Ctrl+I` (when the caret is not in a page of text, where it is italic), or
+**New interlinear** in the + menu. Name the passage, choose Hebrew
 or Greek, and paste the text straight into the dialog: it is split into words
 there and then, because the words have to exist before there is anything to
 annotate.
@@ -475,12 +476,16 @@ out of sight until the caret comes to them. The word count is in the corner.
 | `Shift+Enter` | A new line and nothing more |
 | `Backspace` | Just after a paragraph break, takes both lines of it back at once |
 | `Tab`, `Shift+Tab` | Nest a list item four spaces deeper, or lift it out |
-| `Ctrl+B`, `Ctrl+I`, `Ctrl+Shift+X` | Bold, italic, strikethrough, on and off |
+| `Ctrl+B`, `Ctrl+I`, `Ctrl+U`, `Ctrl+Shift+X` | Bold, italic, underline, strikethrough, on and off |
 | `Ctrl+K` | A link |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Larger, smaller, the usual size |
 
 On a Mac, Command does for Ctrl. Saving, undo, spelling and notes are as
 everywhere else.
+
+`Ctrl+B`, `Ctrl+I` and `Ctrl+U` do the same while the text of an outline is
+being written. Underlining is kept in the file as `<u>…</u>`, Markdown having
+no mark of its own for it.
 
 The button at the right of the header sets the passage **beside** the sermon,
 at the left, and puts it away again. The menu above it chooses what: your own

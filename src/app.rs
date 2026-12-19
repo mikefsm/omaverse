@@ -1124,13 +1124,17 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             if !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK) {
                 return glib::Propagation::Proceed;
             }
-            // While a sermon is being written its keys come first: Ctrl+I
+            // While a page is being written on its keys come first: Ctrl+I
             // is italic there, not a new interlinear.
-            if a.writing.get()
-                && a.view.has_focus()
-                && a.writer_key(key, state) == glib::Propagation::Stop
-            {
-                return glib::Propagation::Stop;
+            if a.view.has_focus() && !a.note_open.get() {
+                let taken = if a.writing.get() {
+                    a.writer_key(key, state) == glib::Propagation::Stop
+                } else {
+                    a.emphasis_key(key, state)
+                };
+                if taken {
+                    return glib::Propagation::Stop;
+                }
             }
             match key {
                 gdk::Key::i | gdk::Key::I => {
@@ -4695,6 +4699,7 @@ impl App {
                     Look::Heading => "w-heading",
                     Look::Strong => "strong",
                     Look::Em => "em",
+                    Look::Underline => "underline",
                     Look::Code => "code",
                     Look::Strike => "w-strike",
                     Look::Quote => "w-quote",
@@ -4737,12 +4742,40 @@ impl App {
         self.view.scroll_mark_onscreen(&buffer.get_insert());
     }
 
+    /// Bold, italic and underline, by the keys every editor gives them, in a
+    /// sermon and in an outline alike. Says whether the key was one of them.
+    fn emphasis_key(&self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        use crate::writer;
+        let ctrl = state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
+        if !ctrl || state.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::ALT_MASK) {
+            return false;
+        }
+        let text = self.text();
+        let insert = self.buffer.iter_at_mark(&self.buffer.get_insert()).offset() as usize;
+        let (start, end) = self
+            .buffer
+            .selection_bounds()
+            .map(|(a, b)| (a.offset() as usize, b.offset() as usize))
+            .unwrap_or((insert, insert));
+        let edit = match key {
+            gdk::Key::b | gdk::Key::B => writer::toggle_wrap(&text, start, end, "**"),
+            gdk::Key::i | gdk::Key::I => writer::toggle_wrap(&text, start, end, "*"),
+            gdk::Key::u | gdk::Key::U => writer::toggle_underline(&text, start, end),
+            _ => return false,
+        };
+        self.writer_edit(edit);
+        true
+    }
+
     /// The keys a sermon is written with. They are Omawrite's.
     fn writer_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         use crate::writer;
         let ctrl = state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = state.contains(gdk::ModifierType::ALT_MASK);
+        if self.emphasis_key(key, state) {
+            return glib::Propagation::Stop;
+        }
         let text = self.text();
         let insert = self.buffer.iter_at_mark(&self.buffer.get_insert()).offset() as usize;
         let (start, end) = self
@@ -4771,8 +4804,6 @@ impl App {
                     None => return glib::Propagation::Proceed,
                 }
             }
-            gdk::Key::b | gdk::Key::B if ctrl && !shift => Some(writer::toggle_wrap(&text, start, end, "**")),
-            gdk::Key::i | gdk::Key::I if ctrl && !shift => Some(writer::toggle_wrap(&text, start, end, "*")),
             gdk::Key::x | gdk::Key::X if ctrl && shift => Some(writer::toggle_wrap(&text, start, end, "~~")),
             gdk::Key::k | gdk::Key::K if ctrl && !shift => Some(writer::link(&text, start, end)),
             _ => None,

@@ -216,6 +216,8 @@ pub enum Emphasis {
     Strong,
     Em,
     Code,
+    /// `<u>underlined</u>`: Markdown has no mark of its own for it.
+    Underline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +249,15 @@ pub fn emphasis(line: &str) -> Vec<Span> {
         if protected(i) {
             i += 1;
             continue;
+        }
+        if chars[i] == '<' && chars[i..].starts_with(&['<', 'u', '>']) {
+            let close = (i + 3..chars.len()).find(|j| chars[*j..].starts_with(&['<', '/', 'u', '>']));
+            if let Some(end) = close.filter(|end| *end > i + 3) {
+                found.push(Span { kind: Emphasis::Underline, text: (i + 3, end), whole: (i, end + 4) });
+                // What is underlined may be bold or italic besides.
+                i += 3;
+                continue;
+            }
         }
         let (kind, marker) = match chars[i] {
             '`' => (Emphasis::Code, 1),
@@ -385,7 +396,8 @@ pub fn install_tags(buffer: &gtk::TextBuffer) {
 
     // A sermon is written as plain Markdown, its markers greyed back and not
     // hidden: see `writer`.
-    table.add(&gtk::TextTag::builder().name("w-marker").foreground("rgba(140,143,150,0.85)").build());
+    table.add(&gtk::TextTag::builder().name("underline").underline(gtk4::pango::Underline::Single).build());
+    table.add(&gtk::TextTag::builder().name("w-marker").foreground("rgba(140,143,150,0.5)").build());
     table.add(&gtk::TextTag::builder().name("w-heading").weight(700).build());
     table.add(&gtk::TextTag::builder().name("w-strike").strikethrough(true).build());
     table.add(
@@ -515,6 +527,7 @@ pub fn restyle_range(
                 Emphasis::Strong => "strong",
                 Emphasis::Em => "em",
                 Emphasis::Code => "code",
+                Emphasis::Underline => "underline",
             };
             buffer.apply_tag_by_name(name, &at(span.text.0), &at(span.text.1));
             if !reveal {

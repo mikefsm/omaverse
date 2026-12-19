@@ -28,6 +28,7 @@ pub enum Look {
     Em,
     Code,
     Strike,
+    Underline,
     Quote,
     Link,
     /// The words a note is attached to.
@@ -171,6 +172,7 @@ pub fn paint(text: &str, caret: Option<(usize, usize)>) -> Vec<Painted> {
                 Emphasis::Strong => Look::Strong,
                 Emphasis::Em => Look::Em,
                 Emphasis::Code => Look::Code,
+                Emphasis::Underline => Look::Underline,
             };
             runs.push(Paint { from: span.text.0, to: span.text.1, look });
             hide(&mut runs, span.whole.0, span.text.0, span.whole);
@@ -194,6 +196,24 @@ pub fn paint(text: &str, caret: Option<(usize, usize)>) -> Vec<Painted> {
         out.push(Painted { runs, prose });
     }
     out
+}
+
+/// Put `<u>` and `</u>` about what is selected, or take them away if they
+/// are there already. With nothing selected the pair is put down empty, the
+/// caret between.
+pub fn toggle_underline(text: &str, start: usize, end: usize) -> Edit {
+    let chars: Vec<char> = text.chars().collect();
+    let (start, end) = (start.min(chars.len()), end.min(chars.len()).max(start.min(chars.len())));
+    let (open, close) = (['<', 'u', '>'], ['<', '/', 'u', '>']);
+    let selected: String = chars[start..end].iter().collect();
+    if start >= 3 && chars[start - 3..start] == open && chars[end..].starts_with(&close) {
+        return Edit { from: start - 3, to: end + 4, text: selected, select: (start - 3, end - 3) };
+    }
+    if end - start >= 7 && chars[start..].starts_with(&open) && chars[..end].ends_with(&close) {
+        let inner: String = chars[start + 3..end - 4].iter().collect();
+        return Edit { from: start, to: end, text: inner, select: (start, end - 7) };
+    }
+    Edit { from: start, to: end, text: format!("<u>{selected}</u>"), select: (start + 3, end + 3) }
 }
 
 /// `~~struck~~`: where each begins and ends, markers included.
@@ -790,6 +810,23 @@ mod tests {
         let within = outline_of(outline, &Reference::parse("1:6-8").unwrap()).unwrap();
         assert_eq!(within[0].1, "Part Two — 1:2-2:3");
         assert_eq!(outline_of(outline, &Reference::parse("9:1-7").unwrap()), None);
+    }
+
+    #[test]
+    fn underline_is_put_on_and_taken_off() {
+        let on = toggle_underline("a word here", 2, 6);
+        assert_eq!(apply("a word here", &on), "a <u>word</u> here");
+        assert_eq!(on.select, (5, 9));
+        // Taken off with the words selected, or the words and their marks.
+        assert_eq!(apply("a <u>word</u> here", &toggle_underline("a <u>word</u> here", 5, 9)), "a word here");
+        assert_eq!(apply("a <u>word</u> here", &toggle_underline("a <u>word</u> here", 2, 13)), "a word here");
+        let empty = toggle_underline("ab", 1, 1);
+        assert_eq!(apply("ab", &empty), "a<u></u>b");
+        assert_eq!(empty.select, (4, 4));
+        assert_eq!(
+            looks("<u>**x**</u>", None)[0][..3],
+            [(3, 8, Look::Underline), (0, 3, Look::Hidden), (8, 12, Look::Hidden)]
+        );
     }
 
     #[test]
