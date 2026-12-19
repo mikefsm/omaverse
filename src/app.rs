@@ -56,6 +56,8 @@ enum Beside {
     Text(PathBuf),
     /// Another document of the passage: its notes, say.
     File(PathBuf),
+    /// The part of the book's outline that is about the passage.
+    Outline(PathBuf, String),
 }
 
 const CSS: &str = "
@@ -375,6 +377,9 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         Some("verse"),
         &[("scale", &0.7), ("weight", &700), ("foreground", &"rgba(140,143,150,1)")],
     );
+    beside_view.buffer().create_tag(Some("outline-top"), &[("weight", &700), ("scale", &1.15)]);
+    beside_view.buffer().create_tag(Some("outline-head"), &[("weight", &700)]);
+    beside_view.buffer().create_tag(Some("outline-body"), &[("scale", &0.92), ("left-margin", &34)]);
     let beside_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
@@ -4793,6 +4798,21 @@ impl App {
                 _ => {}
             }
         }
+        // The book's outline is in the folder above, and may have a section
+        // on these verses.
+        let reference = Passage::load(dir).map(|p| p.reference).unwrap_or_default();
+        if let (Some(wanted), Some(book)) = (Reference::parse(&reference), dir.parent()) {
+            let mut outlines: Vec<PathBuf> = std::fs::read_dir(book)
+                .map(|entries| entries.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            outlines.sort();
+            let found = outlines.into_iter().filter(|p| p.extension().is_some_and(|e| e == "md")).find(|p| {
+                std::fs::read_to_string(p).is_ok_and(|text| crate::writer::outline_of(&text, &wanted).is_some())
+            });
+            if let Some(outline) = found {
+                english.push(("The outline of this passage".to_string(), Beside::Outline(outline, reference)));
+            }
+        }
         english.extend(texts);
         english.extend(files);
 
@@ -4831,6 +4851,22 @@ impl App {
         match &source {
             Beside::File(path) => {
                 buffer.insert(&mut end, &std::fs::read_to_string(path).unwrap_or_default());
+            }
+            Beside::Outline(path, reference) => {
+                let lines = Reference::parse(reference).and_then(|wanted| {
+                    crate::writer::outline_of(&std::fs::read_to_string(path).unwrap_or_default(), &wanted)
+                });
+                for (depth, line) in lines.unwrap_or_default() {
+                    match depth {
+                        // Each heading is set in by how far down it is.
+                        Some(depth) => {
+                            let tag = if depth == 0 { "outline-top" } else { "outline-head" };
+                            let inset = "\u{2003}".repeat(depth.saturating_sub(1));
+                            buffer.insert_with_tags_by_name(&mut end, &format!("{inset}{line}\n"), &[tag]);
+                        }
+                        None => buffer.insert_with_tags_by_name(&mut end, &format!("{line}\n"), &["outline-body"]),
+                    }
+                }
             }
             Beside::English(path) | Beside::Text(path) => {
                 let english = matches!(source, Beside::English(_));

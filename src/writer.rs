@@ -524,6 +524,60 @@ pub fn verses(sheet: &Interlinear, english: bool) -> Vec<(String, String)> {
     out.into_iter().map(|(verse, words)| (verse, words.join(" "))).collect()
 }
 
+/// The part of a book's outline that is about a passage: each line of it,
+/// with how deep it sits under the section's own heading when it is a
+/// heading itself. The section is the one given exactly those verses, the
+/// outermost if several are; failing that, the smallest that holds them.
+pub fn outline_of(outline: &str, passage: &crate::reference::Reference) -> Option<Vec<(Option<usize>, String)>> {
+    use crate::docview::Line;
+    use crate::reference::Reference;
+    let lines: Vec<&str> = outline.lines().collect();
+    let kinds = docview::classify(outline);
+    let mut exact: Option<usize> = None;
+    let mut holding: Option<(usize, usize)> = None;
+    for (n, kind) in kinds.iter().enumerate() {
+        let Line::Heading { marker, .. } = kind else { continue };
+        let title = lines[n].get(*marker..).unwrap_or("").trim();
+        // What the line beneath says wins over what the heading says.
+        let beneath = (n + 1..kinds.len())
+            .find(|m| kinds[*m] != Line::Blank)
+            .filter(|m| kinds[*m] == Line::Ref)
+            .and_then(|m| docview::ref_marker(lines[m]))
+            .and_then(Reference::parse);
+        let Some(covers) = beneath.or_else(|| crate::reference::in_title(title).map(|(r, _)| r)) else {
+            continue;
+        };
+        if covers.start == passage.start && covers.end == passage.end {
+            exact = Some(n);
+            break;
+        }
+        if covers.start <= passage.start && passage.end <= covers.end {
+            let size = docview::section_range(outline, n).1 - n;
+            if holding.is_none_or(|(_, least)| size < least) {
+                holding = Some((n, size));
+            }
+        }
+    }
+    let at = exact.or(holding.map(|(n, _)| n))?;
+    let top = match kinds[at] {
+        Line::Heading { depth, .. } => depth,
+        _ => 0,
+    };
+    let (from, to) = docview::section_range(outline, at);
+    let mut out = Vec::new();
+    for n in from..to.min(lines.len()) {
+        match &kinds[n] {
+            Line::Heading { depth, marker } => out.push((
+                Some(depth.saturating_sub(top)),
+                lines[n].get(*marker..).unwrap_or("").trim().to_string(),
+            )),
+            Line::Body { .. } => out.push((None, lines[n].trim().to_string())),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +771,25 @@ mod tests {
         assert_eq!(word_count("---\ntitle: A Sermon\n---\n\n# Opening\n\nIn the beginning — God."), 5);
         assert_eq!(word_count(""), 0);
         assert_eq!(word_count("- one\n- two ** --"), 2);
+    }
+
+    #[test]
+    fn the_part_of_an_outline_about_a_passage_is_found() {
+        use crate::reference::Reference;
+        let outline = "---\ntitle: Genesis\n---\n\n# Creation — 1:1-2:3\n\n## Part One — 1:1\n\nIn the beginning.\n\n## Part Two — 1:2-2:3\n\n### Day One\n<!-- ref: 1:3-5 -->\n\nLight.\n\n# The Garden — 2:4-25\n\nEden.\n";
+        let whole = outline_of(outline, &Reference::parse("Genesis 1:1-2:3").unwrap()).unwrap();
+        assert_eq!(whole[0], (Some(0), "Creation — 1:1-2:3".to_string()));
+        assert_eq!(whole[1], (Some(1), "Part One — 1:1".to_string()));
+        assert_eq!(whole[2], (None, "In the beginning.".to_string()));
+        assert_eq!(whole.last().unwrap(), &(None, "Light.".to_string()));
+        assert!(!whole.iter().any(|(_, line)| line.contains("Eden") || line.contains("ref:")));
+        // A section marked beneath its heading is found by that.
+        let day = outline_of(outline, &Reference::parse("1:3-5").unwrap()).unwrap();
+        assert_eq!(day, [(Some(0), "Day One".to_string()), (None, "Light.".to_string())]);
+        // Verses no section is given exactly come from the smallest holding them.
+        let within = outline_of(outline, &Reference::parse("1:6-8").unwrap()).unwrap();
+        assert_eq!(within[0].1, "Part Two — 1:2-2:3");
+        assert_eq!(outline_of(outline, &Reference::parse("9:1-7").unwrap()), None);
     }
 
     #[test]

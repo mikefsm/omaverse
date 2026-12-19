@@ -481,7 +481,8 @@ everywhere else.
 The button at the right of the header sets the passage **beside** the sermon,
 at the left, and puts it away again. The menu above it chooses what: your own
 English, which is the glosses of the passage's interlinear read as running
-text, verse by verse; the Greek or Hebrew itself; or the passage's notes.
+text, verse by verse; the part of the book's outline that is about these
+verses; the Greek or Hebrew itself; or the passage's notes.
 What was showing is what shows the next time.
 
 The face is IBM Plex Mono, which is installed with the program (see
