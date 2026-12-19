@@ -530,8 +530,17 @@ the card aside. A change is known by the words it quotes, so a card whose
 words you have since rewritten says that it no longer applies, and one whose
 new words are in the sermon says so, whether Apply put them there or you did.
 
-The analysis is kept in the passage's folder as `analysis.json`, and is there
-the next time the sermon is opened. **Analyse again** replaces it.
+Every remark and every card has **Discuss**, which opens a conversation with
+Claude about that one thing: ask what it meant, or say why you disagree. Each
+message goes with the sermon as it then stands, so Claude answers from the
+page as it is and not as it was. If the talk comes to better wording, Claude
+changes the card to it, and the card's Apply makes the new change; wording
+that comes of a remark is added as a card under the same head. One answer is
+waited for at a time.
+
+The analysis is kept in the passage's folder as `analysis.json`, with what was
+said about it, and is there the next time the sermon is opened. **Analyse
+again** replaces all of it.
 
 **Claude settings…** in the document menu holds three things:
 

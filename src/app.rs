@@ -272,6 +272,12 @@ pub struct App {
     analysing: RefCell<Option<(PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
     /// Whether there is an API key, once that has been looked into.
     keyed: Cell<Option<bool>>,
+    /// The conversation with Claude an answer is awaited in: whose passage,
+    /// about what, and the way to give it up.
+    #[allow(clippy::type_complexity)]
+    talking: RefCell<Option<(PathBuf, crate::analysis::Item, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
+    /// The passage whose analysis the pane last showed.
+    analysis_of: RefCell<Option<PathBuf>>,
     home: crate::home::Home,
     /// Set while a text is being fetched for reading, so it is asked for once.
     fetching: Cell<bool>,
@@ -883,6 +889,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         analysis,
         analysing: RefCell::new(None),
         keyed: Cell::new(None),
+        talking: RefCell::new(None),
+        analysis_of: RefCell::new(None),
         home,
         fetching: Cell::new(false),
         fetch_queue: RefCell::new(Vec::new()),
@@ -1618,6 +1626,10 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         app.analysis.connect_find(move |words| a.find_words(&words));
         let a = app.clone();
         app.analysis.connect_settings(move |()| a.claude_settings());
+        let a = app.clone();
+        app.analysis.connect_say(move |(item, said)| a.discuss(item, said));
+        let a = app.clone();
+        app.analysis.connect_hush(move |()| a.hush());
     }
     {
         // A note chosen in the list goes where the caret is.
@@ -5792,9 +5804,150 @@ impl App {
     }
 
     fn show_analysis(&self, dir: &Path) {
+        // Conversations that were open belong to the sermon they were about.
+        if self.analysis_of.borrow().as_deref() != Some(dir) {
+            self.analysis.close_threads();
+            *self.analysis_of.borrow_mut() = Some(dir.to_path_buf());
+        }
         self.analysis.show(crate::analysis::load(dir), &self.text(), self.keyed());
         let with_claude = self.analysing.borrow().as_ref().is_some_and(|(d, _)| d == dir);
         self.analysis.set_busy(with_claude.then_some("Claude is reading the sermon…"));
+        let awaited = self.talking.borrow().as_ref().filter(|(d, _, _)| d == dir).map(|(_, item, _)| *item);
+        self.analysis.set_waiting(awaited);
+    }
+
+    /// What is sent with the open sermon: the sermon as it stands, and what
+    /// there is of its passage.
+    fn asked(&self, dir: &Path) -> crate::analysis::Asked {
+        let sermon = self.text();
+        let words = crate::writer::word_count(&sermon);
+        let found = Passage::load(dir);
+        // The passage's part of the book's outline, as it would be shown
+        // beside the sermon.
+        let outline = self.beside_sources.borrow().iter().find_map(|(_, source)| match source {
+            Beside::Outline(path, reference) => {
+                let wanted = Reference::parse(reference)?;
+                let lines = crate::writer::outline_of(&std::fs::read_to_string(path).ok()?, &wanted)?;
+                let lines: Vec<String> = lines
+                    .into_iter()
+                    .map(|(depth, line)| match depth {
+                        Some(depth) => format!("{} {}", "#".repeat(depth + 1), line.trim()),
+                        None => line.trim_end().to_string(),
+                    })
+                    .collect();
+                Some(lines.join("\n"))
+            }
+            _ => None,
+        });
+        let cfg = self.cfg.borrow();
+        crate::analysis::Asked {
+            model: cfg.claude_model.clone().unwrap_or_else(|| crate::analysis::MODELS[0].0.to_string()),
+            standard: cfg.standard.clone().unwrap_or_default(),
+            sermon,
+            reference: found.as_ref().map(|p| p.reference.clone()).unwrap_or_default(),
+            title: found.as_ref().and_then(|p| p.title.clone()),
+            series: found.as_ref().and_then(|p| p.series.clone()),
+            readings: found.iter().flat_map(|p| [p.ot_reading.clone(), p.nt_reading.clone()]).flatten().collect(),
+            words,
+            goal: found.as_ref().and_then(|p| p.word_goal),
+            outline,
+            notes: std::fs::read_to_string(dir.join(Piece::Notes.file_name())).ok(),
+        }
+    }
+
+    /// Say something to Claude about one item of the analysis, and wait
+    /// for what it says back.
+    fn discuss(self: &Rc<Self>, item: crate::analysis::Item, said: String) {
+        use crate::analysis::{self, Heard, Turn, Who};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::TryRecvError;
+        use std::sync::Arc;
+        let Some(dir) = self.open_passage().filter(|_| self.writing.get()) else { return };
+        if self.talking.borrow().is_some() {
+            return;
+        }
+        let Some((key, _)) = analysis::key::get() else {
+            self.keyed.set(Some(false));
+            self.show_analysis(&dir);
+            return;
+        };
+        let Some(mut kept) = analysis::load(&dir) else { return };
+        if !kept.say(item, Turn { who: Who::You, text: said, revised: false }) {
+            return;
+        }
+        let Some(body) = analysis::talk_body(&self.asked(&dir), &kept, item) else { return };
+        if let Err(e) = analysis::save(&dir, &kept) {
+            self.toasts.add_toast(adw::Toast::new(&format!("Could not keep the analysis — {e}")));
+        }
+        // An answer belongs to the analysis it was asked of, which may be
+        // made again before the answer comes.
+        let summary = kept.summary.clone();
+        self.analysis.show(Some(kept), &self.text(), true);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let heard = analysis::talk(key, body, stop.clone());
+        *self.talking.borrow_mut() = Some((dir.clone(), item, stop.clone()));
+        self.analysis.set_waiting(Some(item));
+        let me = self.clone();
+        glib::timeout_add_local(Duration::from_millis(200), move || {
+            if stop.load(Ordering::Relaxed) {
+                return glib::ControlFlow::Break;
+            }
+            loop {
+                let outcome = match heard.try_recv() {
+                    Ok(Heard::Writing(_)) => continue,
+                    Ok(Heard::Done(outcome)) => outcome,
+                    Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Err(TryRecvError::Disconnected) => Err("The answer stopped before it was finished.".to_string()),
+                };
+                *me.talking.borrow_mut() = None;
+                me.talked(&dir, item, &summary, outcome);
+                return glib::ControlFlow::Break;
+            }
+        });
+    }
+
+    /// Keep what Claude said back, and show it if its sermon is open.
+    fn talked(&self, dir: &Path, item: crate::analysis::Item, summary: &str, outcome: Result<crate::analysis::Reply, String>) {
+        let shown = self.shows_analysis_of(dir);
+        match outcome {
+            Ok(reply) => {
+                let kept = crate::analysis::load(dir).filter(|kept| kept.summary == summary);
+                let Some(mut kept) = kept else {
+                    if shown {
+                        self.analysis.set_waiting(None);
+                    }
+                    return;
+                };
+                if kept.answer(item, reply) {
+                    if let Err(e) = crate::analysis::save(dir, &kept) {
+                        self.toasts.add_toast(adw::Toast::new(&format!("Could not keep the analysis — {e}")));
+                    }
+                }
+                if shown {
+                    self.analysis.show(Some(kept), &self.text(), true);
+                    self.analysis.set_waiting(None);
+                } else {
+                    self.toasts.add_toast(adw::Toast::new("Claude has answered, beside its sermon"));
+                }
+            }
+            Err(why) => {
+                if shown {
+                    self.analysis.set_waiting(None);
+                    self.analysis.fail(&why);
+                } else {
+                    self.toasts.add_toast(adw::Toast::new(&format!("Claude's answer failed — {why}")));
+                }
+            }
+        }
+    }
+
+    /// Give up on the answer that is being waited for.
+    fn hush(&self) {
+        if let Some((_, _, stop)) = self.talking.borrow_mut().take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.analysis.set_waiting(None);
     }
 
     /// Bring the analysis beside the sermon that is open.
@@ -5826,45 +5979,11 @@ impl App {
             self.show_analysis(&dir);
             return;
         };
-        let sermon = self.text();
-        let words = crate::writer::word_count(&sermon);
-        if words < 50 {
+        let asked = self.asked(&dir);
+        if asked.words < 50 {
             self.analysis.fail("There is not enough of the sermon yet for Claude to read.");
             return;
         }
-        let found = Passage::load(&dir);
-        // The passage's part of the book's outline, as it would be shown
-        // beside the sermon.
-        let outline = self.beside_sources.borrow().iter().find_map(|(_, source)| match source {
-            Beside::Outline(path, reference) => {
-                let wanted = Reference::parse(reference)?;
-                let lines = crate::writer::outline_of(&std::fs::read_to_string(path).ok()?, &wanted)?;
-                let lines: Vec<String> = lines
-                    .into_iter()
-                    .map(|(depth, line)| match depth {
-                        Some(depth) => format!("{} {}", "#".repeat(depth + 1), line.trim()),
-                        None => line.trim_end().to_string(),
-                    })
-                    .collect();
-                Some(lines.join("\n"))
-            }
-            _ => None,
-        });
-        let cfg = self.cfg.borrow();
-        let asked = analysis::Asked {
-            model: cfg.claude_model.clone().unwrap_or_else(|| analysis::MODELS[0].0.to_string()),
-            standard: cfg.standard.clone().unwrap_or_default(),
-            sermon,
-            reference: found.as_ref().map(|p| p.reference.clone()).unwrap_or_default(),
-            title: found.as_ref().and_then(|p| p.title.clone()),
-            series: found.as_ref().and_then(|p| p.series.clone()),
-            readings: found.iter().flat_map(|p| [p.ot_reading.clone(), p.nt_reading.clone()]).flatten().collect(),
-            words,
-            goal: found.as_ref().and_then(|p| p.word_goal),
-            outline,
-            notes: std::fs::read_to_string(dir.join(Piece::Notes.file_name())).ok(),
-        };
-        drop(cfg);
 
         let stop = Arc::new(AtomicBool::new(false));
         let heard = analysis::ask(key, asked, stop.clone());

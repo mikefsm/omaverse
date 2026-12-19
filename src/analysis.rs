@@ -14,7 +14,9 @@ use gtk4 as gtk;
 use gtk4::pango;
 use gtk4::prelude::*;
 use serde::{Deserialize, Serialize};
+use gtk4::glib;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -72,6 +74,35 @@ pub struct Remark {
     pub remark: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quote: String,
+    /// What has been said about it since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat: Vec<Turn>,
+}
+
+/// Who said something in a conversation about a remark or a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Who {
+    You,
+    Claude,
+}
+
+/// One thing said in such a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub who: Who,
+    pub text: String,
+    /// Whether Claude offered new wording with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revised: bool,
+}
+
+/// What a conversation is about: a remark or a suggested change, by where
+/// it is in the analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Item {
+    Remark(usize),
+    Suggestion(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +127,26 @@ pub struct Suggestion {
     /// Whether it was looked at and not wanted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissed: bool,
+    /// What has been said about it since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat: Vec<Turn>,
+}
+
+/// New wording that came of talking a remark or a change over.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Revision {
+    pub kind: Kind,
+    pub original: String,
+    pub replacement: String,
+    pub reason: String,
+}
+
+/// What Claude says back in a conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Reply {
+    pub reply: String,
+    #[serde(default)]
+    pub revision: Option<Revision>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +163,53 @@ pub struct Analysis {
     pub when: String,
     #[serde(default)]
     pub words: usize,
+}
+
+impl Analysis {
+    pub fn chat(&self, item: Item) -> Option<&Vec<Turn>> {
+        match item {
+            Item::Remark(at) => self.remarks.get(at).map(|r| &r.chat),
+            Item::Suggestion(at) => self.suggestions.get(at).map(|s| &s.chat),
+        }
+    }
+
+    /// Add something to the conversation about an item. Says whether the
+    /// item was there to be talked about.
+    pub fn say(&mut self, item: Item, turn: Turn) -> bool {
+        let chat = match item {
+            Item::Remark(at) => self.remarks.get_mut(at).map(|r| &mut r.chat),
+            Item::Suggestion(at) => self.suggestions.get_mut(at).map(|s| &mut s.chat),
+        };
+        chat.map(|chat| chat.push(turn)).is_some()
+    }
+
+    /// Take Claude's answer into the conversation. New wording for a change
+    /// becomes the change, taken up again if it had been put aside; new
+    /// wording that comes of a remark becomes a change under the same head.
+    pub fn answer(&mut self, item: Item, reply: Reply) -> bool {
+        let revised = reply.revision.is_some();
+        if !self.say(item, Turn { who: Who::Claude, text: reply.reply.trim().to_string(), revised }) {
+            return false;
+        }
+        let Some(new) = reply.revision else { return true };
+        match item {
+            Item::Suggestion(at) => {
+                let s = &mut self.suggestions[at];
+                (s.kind, s.original, s.replacement, s.reason) = (new.kind, new.original, new.replacement, new.reason);
+                s.dismissed = false;
+            }
+            Item::Remark(at) => self.suggestions.push(Suggestion {
+                area: self.remarks[at].area,
+                kind: new.kind,
+                original: new.original,
+                replacement: new.replacement,
+                reason: new.reason,
+                dismissed: false,
+                chat: Vec::new(),
+            }),
+        }
+        true
+    }
 }
 
 pub fn file_in(dir: &Path) -> PathBuf {
@@ -327,8 +425,101 @@ pub fn prompt(asked: &Asked) -> (String, String) {
         tagged(&mut user, "study_notes", notes);
     }
     tagged(&mut user, "sermon", &asked.sermon);
-    user.push_str("Review the sermon.");
     (system, user)
+}
+
+const TALKING: &str = "\
+You read a preacher's sermon manuscript and gave him an analysis of it. He is now talking one item of that analysis over with you: a remark you made, or a small change you suggested. He wrote the sermon and will preach it, and he may know things about the passage, his people or his purpose that you do not.
+
+Answer as a colleague would across a desk: directly, in a few sentences of plain prose. No headings, lists or Markdown, since your reply is shown as plain text. If he is right, say so and change your mind; if you still think the point stands, say why, once, without repeating your first reasons. If he asks a question about the text or about doctrine, answer it.
+
+The sermon you are given is the sermon as it stands now. It may have changed since your analysis, so read it afresh before saying what it does or does not say. It is written to be heard, not read.
+
+`reply` is what you say to him. `revision` is new wording, and is null unless the conversation calls for it: he asks for another version or a different approach, or you concede something that changes what you would suggest, or a remark has come to a point where exact words would help. Do not repeat a suggestion unchanged as a revision. When you give one:
+- Keep it small: a sentence or short paragraph rewritten, or a sentence or two added, in his own voice and register.
+- `original` must be copied from the sermon as it now stands, exactly, character for character, including any Markdown marks inside it; it must lie within a single paragraph and be long enough to occur only once.
+- For kind `replace`, `replacement` takes the place of `original`.
+- For kind `insert_after`, `original` is the sentence, paragraph or heading the new words go after, and `replacement` is only the new words. If `original` ends its paragraph the new words become a paragraph of their own; otherwise they continue the same paragraph.
+- `reason` says in a sentence why this wording.
+Say in `reply` that you have offered new wording, without quoting all of it again.";
+
+/// The request that carries a conversation about one item on by a turn.
+/// `None` if there is no such item, or nothing has been said of it.
+pub fn talk_body(asked: &Asked, analysis: &Analysis, item: Item) -> Option<serde_json::Value> {
+    let chat = analysis.chat(item).filter(|chat| !chat.is_empty())?;
+    let system = format!("{TALKING}\n\n{}", doctrine(&asked.standard));
+    let (_, mut user) = prompt(asked);
+    tagged(&mut user, "your_summary_of_the_sermon", &analysis.summary);
+    let about = match item {
+        Item::Remark(at) => {
+            let r = &analysis.remarks[at];
+            let mut about = format!("A remark you made under \"{}\":\n{}", r.area.title(), r.remark);
+            if !r.quote.trim().is_empty() {
+                about.push_str(&format!("\nThe words of the sermon it was about: {}", r.quote));
+            }
+            about
+        }
+        Item::Suggestion(at) => {
+            let s = &analysis.suggestions[at];
+            let (did, old, new) = match s.kind {
+                Kind::Replace => ("replace", "In place of", "Put"),
+                Kind::InsertAfter => ("insert_after", "After", "Add"),
+            };
+            let stands = match standing(&asked.sermon, s) {
+                Standing::Open => "It has not been made in the sermon.",
+                Standing::Made => "Its new words are now in the sermon.",
+                Standing::Dismissed => "He put it aside.",
+                Standing::Gone => "The words it was about are no longer in the sermon as you quoted them.",
+            };
+            format!(
+                "A change you suggested under \"{}\", of kind {did}:\n{old}: {}\n{new}: {}\nYour reason: {}\n{stands}",
+                s.area.title(),
+                s.original,
+                s.replacement,
+                s.reason
+            )
+        }
+    };
+    tagged(&mut user, "item_under_discussion", &about);
+    let said: Vec<String> = chat
+        .iter()
+        .map(|turn| format!("{}: {}", if turn.who == Who::You { "Preacher" } else { "You" }, turn.text.trim()))
+        .collect();
+    tagged(&mut user, "conversation_so_far", &said.join("\n\n"));
+    user.push_str("Answer the preacher's last message.");
+    Some(serde_json::json!({
+        "model": asked.model,
+        "max_tokens": 16000,
+        "stream": true,
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
+        "output_config": {
+            "effort": "medium",
+            "format": {"type": "json_schema", "schema": {
+                "type": "object",
+                "properties": {
+                    "reply": {"type": "string"},
+                    "revision": {"anyOf": [
+                        {"type": "null"},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["replace", "insert_after"]},
+                                "original": {"type": "string"},
+                                "replacement": {"type": "string"},
+                                "reason": {"type": "string"}
+                            },
+                            "required": ["kind", "original", "replacement", "reason"],
+                            "additionalProperties": false
+                        }
+                    ]}
+                },
+                "required": ["reply", "revision"],
+                "additionalProperties": false
+            }}
+        },
+        "fallbacks": "default"
+    }))
 }
 
 fn schema() -> serde_json::Value {
@@ -373,7 +564,8 @@ fn schema() -> serde_json::Value {
 
 /// The request, as it is sent.
 pub fn body(asked: &Asked) -> serde_json::Value {
-    let (system, user) = prompt(asked);
+    let (system, mut user) = prompt(asked);
+    user.push_str("Review the sermon.");
     serde_json::json!({
         "model": asked.model,
         "max_tokens": 32000,
@@ -394,10 +586,10 @@ pub fn body(asked: &Asked) -> serde_json::Value {
 
 /// What comes back while a sermon is being read, and at the end of it.
 #[derive(Debug)]
-pub enum Heard {
+pub enum Heard<T> {
     /// How many characters of the answer have come so far.
     Writing(usize),
-    Done(Result<Analysis, String>),
+    Done(Result<T, String>),
 }
 
 /// What a stream of events came to.
@@ -465,7 +657,9 @@ fn base() -> String {
         .unwrap_or_else(|| "https://api.anthropic.com".to_string())
 }
 
-fn ask_once(key: &str, asked: &Asked, stop: &AtomicBool, heard: &mpsc::Sender<Heard>) -> Result<Analysis, (bool, String)> {
+/// Send a request and gather its answer. An error says first whether it is
+/// worth asking again.
+fn send_once(key: &str, body: &serde_json::Value, stop: &AtomicBool, so_far: &dyn Fn(usize)) -> Result<Told, (bool, String)> {
     use std::time::Duration;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -487,7 +681,7 @@ fn ask_once(key: &str, asked: &Asked, stop: &AtomicBool, heard: &mpsc::Sender<He
         .header("x-api-key", key)
         .header("anthropic-version", "2026-10-21")
         .header("anthropic-beta", "server-side-fallback-2026-07-01")
-        .send(body(asked).to_string());
+        .send(body.to_string());
     let mut response = match sent {
         Ok(response) => response,
         Err(e) => return Err((false, format!("Could not reach Anthropic — check the connection. ({e})"))),
@@ -507,10 +701,10 @@ fn ask_once(key: &str, asked: &Asked, stop: &AtomicBool, heard: &mpsc::Sender<He
             return Err((false, "The connection was lost before the analysis was finished.".to_string()));
         };
         if hear(&mut told, &line) {
-            let _ = heard.send(Heard::Writing(told.text.chars().count()));
+            so_far(told.text.chars().count());
         }
     }
-    if let Some(error) = told.error {
+    if let Some(error) = told.error.take() {
         return Err((false, format!("Anthropic's service broke off: {error}")));
     }
     match told.stop.as_deref() {
@@ -519,29 +713,34 @@ fn ask_once(key: &str, asked: &Asked, stop: &AtomicBool, heard: &mpsc::Sender<He
         None => return Err((false, "The connection was lost before the analysis was finished.".to_string())),
         _ => {}
     }
-    let mut analysis: Analysis = serde_json::from_str(told.text.trim())
-        .map_err(|e| (false, format!("The answer could not be read ({e}).")))?;
-    analysis.model = told.answered_by.unwrap_or_else(|| asked.model.clone());
-    analysis.words = asked.words;
-    Ok(analysis)
+    Ok(told)
 }
 
-/// Send a sermon to be read, away from the window. What is heard comes back
-/// down the channel, ending in a `Done`; setting `stop` gives it up, and
-/// then nothing more is sent.
-pub fn ask(key: String, asked: Asked, stop: Arc<AtomicBool>) -> mpsc::Receiver<Heard> {
+/// Send a request away from the window. What is heard comes back down the
+/// channel, ending in a `Done`; setting `stop` gives it up, and then nothing
+/// more is sent. `read` makes of the answer's text, and the name of the
+/// model if another answered than was asked, what was wanted.
+fn run<T: Send + 'static>(
+    key: String,
+    body: serde_json::Value,
+    stop: Arc<AtomicBool>,
+    read: impl FnOnce(&str, Option<String>) -> Result<T, String> + Send + 'static,
+) -> mpsc::Receiver<Heard<T>> {
     let (send, heard) = mpsc::channel();
     std::thread::spawn(move || {
         let mut tries = 0;
         let outcome = loop {
             tries += 1;
-            match ask_once(&key, &asked, &stop, &send) {
+            let so_far = |chars: usize| {
+                let _ = send.send(Heard::Writing(chars));
+            };
+            match send_once(&key, &body, &stop, &so_far) {
                 // A busy service is worth one more knock at the door.
                 Err((true, _)) if tries < 2 && !stop.load(Ordering::Relaxed) => {
                     std::thread::sleep(std::time::Duration::from_secs(4));
                 }
                 Err((_, why)) => break Err(why),
-                Ok(analysis) => break Ok(analysis),
+                Ok(told) => break read(told.text.trim(), told.answered_by),
             }
         };
         if !stop.load(Ordering::Relaxed) {
@@ -549,6 +748,24 @@ pub fn ask(key: String, asked: Asked, stop: Arc<AtomicBool>) -> mpsc::Receiver<H
         }
     });
     heard
+}
+
+/// Send a sermon to be read.
+pub fn ask(key: String, asked: Asked, stop: Arc<AtomicBool>) -> mpsc::Receiver<Heard<Analysis>> {
+    run(key, body(&asked), stop, move |text, answered_by| {
+        let mut analysis: Analysis =
+            serde_json::from_str(text).map_err(|e| format!("The answer could not be read ({e})."))?;
+        analysis.model = answered_by.unwrap_or(asked.model);
+        analysis.words = asked.words;
+        Ok(analysis)
+    })
+}
+
+/// Carry a conversation about one item of an analysis on by a turn.
+pub fn talk(key: String, body: serde_json::Value, stop: Arc<AtomicBool>) -> mpsc::Receiver<Heard<Reply>> {
+    run(key, body, stop, |text, _| {
+        serde_json::from_str(text).map_err(|e| format!("The answer could not be read ({e})."))
+    })
 }
 
 // ---- the key ----------------------------------------------------------------
@@ -656,6 +873,9 @@ pub const CSS: &str = "
 .oma-analysis-done { font-size: 0.8em; font-weight: 700; color: #3a9a5c; }
 .oma-analysis-off { opacity: 0.5; }
 .oma-analysis-error { color: @error_color; }
+.oma-analysis-thread { margin-top: 4px; padding: 6px 0 2px 10px; border-left: 2px solid alpha(@accent_bg_color, 0.55); }
+.oma-analysis-you { font-style: italic; }
+.oma-analysis-thread entry { min-height: 0; padding: 3px 8px; font-size: 0.92em; }
 .oma-analysis button, button.oma-analysis-run { min-height: 0; padding: 4px 11px; font-size: 0.86em; }
 ";
 
@@ -675,6 +895,13 @@ struct Inner {
     standings: RefCell<Vec<Standing>>,
     busy: Cell<bool>,
     keyed: Cell<bool>,
+    /// The conversations that are open, the one an answer is awaited in,
+    /// and the one whose line is to be typed in next.
+    open: RefCell<HashSet<Item>>,
+    waiting: Cell<Option<Item>>,
+    refocus: Cell<Option<Item>>,
+    on_say: Told1<(Item, String)>,
+    on_hush: Told1<()>,
     on_run: Told1<bool>,
     on_apply: Told1<usize>,
     on_dismiss: Told1<(usize, bool)>,
@@ -763,6 +990,11 @@ impl Panel {
             standings: RefCell::new(Vec::new()),
             busy: Cell::new(false),
             keyed: Cell::new(false),
+            open: RefCell::new(HashSet::new()),
+            waiting: Cell::new(None),
+            refocus: Cell::new(None),
+            on_say: RefCell::new(None),
+            on_hush: RefCell::new(None),
             on_run: RefCell::new(None),
             on_apply: RefCell::new(None),
             on_dismiss: RefCell::new(None),
@@ -801,6 +1033,32 @@ impl Panel {
         *self.inner.on_settings.borrow_mut() = Some(Box::new(f));
     }
 
+    /// What to do when something is said in a conversation about an item.
+    pub fn connect_say(&self, f: impl Fn((Item, String)) + 'static) {
+        *self.inner.on_say.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// What to do when an answer is no longer to be waited for.
+    pub fn connect_hush(&self, f: impl Fn(()) + 'static) {
+        *self.inner.on_hush.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Say which conversation an answer is awaited in, if any. When one has
+    /// come, its line is where the caret goes.
+    pub fn set_waiting(&self, item: Option<Item>) {
+        let was = self.inner.waiting.replace(item);
+        if item.is_none() {
+            self.inner.refocus.set(was);
+        }
+        self.inner.fill();
+    }
+
+    /// Put away every open conversation: another sermon's analysis is to
+    /// be shown.
+    pub fn close_threads(&self) {
+        self.inner.open.borrow_mut().clear();
+    }
+
     pub fn suggestion(&self, at: usize) -> Option<Suggestion> {
         self.inner.analysis.borrow().as_ref()?.suggestions.get(at).cloned()
     }
@@ -813,8 +1071,8 @@ impl Panel {
             analysis.iter().flat_map(|a| a.suggestions.iter().map(|s| standing(sermon, s))).collect();
         *self.inner.analysis.borrow_mut() = analysis;
         self.inner.error.set_visible(false);
-        self.fill();
-        self.say();
+        self.inner.fill();
+        self.inner.say();
     }
 
     /// Look again at how the suggestions stand, as the sermon is written.
@@ -827,8 +1085,8 @@ impl Panel {
             return;
         }
         *self.inner.standings.borrow_mut() = now;
-        self.fill();
-        self.say();
+        self.inner.fill();
+        self.inner.say();
     }
 
     /// Say that an answer is being waited for, or that it no longer is.
@@ -845,7 +1103,7 @@ impl Panel {
                 i.run.remove_css_class("suggested-action");
                 i.run.set_sensitive(true);
             }
-            None => self.say(),
+            None => self.inner.say(),
         }
     }
 
@@ -854,10 +1112,12 @@ impl Panel {
         self.inner.error.set_text(why);
         self.inner.error.set_visible(true);
     }
+}
 
+impl Inner {
     /// The line at the top, and what the button offers.
     fn say(&self) {
-        let i = &self.inner;
+        let i = self;
         if i.busy.get() {
             return;
         }
@@ -888,8 +1148,8 @@ impl Panel {
         });
     }
 
-    fn fill(&self) {
-        let i = &self.inner;
+    fn fill(self: &Rc<Self>) {
+        let i = self;
         while let Some(child) = i.page.first_child() {
             i.page.remove(&child);
         }
@@ -909,55 +1169,168 @@ impl Panel {
         i.page.append(&words(&analysis.summary, "oma-analysis-summary"));
         let standings = i.standings.borrow();
         for area in Area::ALL {
-            let remarks: Vec<&Remark> = analysis.remarks.iter().filter(|r| r.area == area).collect();
+            let remarks: Vec<(usize, &Remark)> =
+                analysis.remarks.iter().enumerate().filter(|(_, r)| r.area == area).collect();
             let changes: Vec<(usize, &Suggestion)> =
                 analysis.suggestions.iter().enumerate().filter(|(_, s)| s.area == area).collect();
             if remarks.is_empty() && changes.is_empty() {
                 continue;
             }
             i.page.append(&words(area.title(), "oma-analysis-head"));
-            for remark in remarks {
+            for (at, remark) in remarks {
                 let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
                 line.add_css_class("oma-analysis-remark");
                 line.append(&words(&remark.remark, "oma-analysis-said"));
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
                 if !remark.quote.trim().is_empty() {
                     let find = small("Show the place", "Go to these words in the sermon");
-                    find.set_halign(gtk::Align::Start);
                     let (inner, quote) = (i.clone(), remark.quote.clone());
                     find.connect_clicked(move |_| tell(&inner.on_find, quote.clone()));
-                    line.append(&find);
+                    row.append(&find);
+                }
+                row.append(&i.discuss(Item::Remark(at), remark.chat.len()));
+                line.append(&row);
+                if let Some(thread) = i.thread(Item::Remark(at), &remark.chat) {
+                    line.append(&thread);
                 }
                 i.page.append(&line);
             }
             for (at, s) in changes {
                 let stands = standings.get(at).copied().unwrap_or(Standing::Gone);
-                i.page.append(&self.card(at, s, stands));
+                i.page.append(&i.card(at, s, stands));
             }
         }
     }
 
-    fn card(&self, at: usize, s: &Suggestion, stands: Standing) -> gtk::Box {
-        let i = &self.inner;
+    /// The button that opens the conversation about an item, and shuts it.
+    fn discuss(self: &Rc<Self>, item: Item, said: usize) -> gtk::Button {
+        let label = match said {
+            0 => "Discuss".to_string(),
+            n => format!("Discuss · {n}"),
+        };
+        let b = small(&label, "Talk this over with Claude");
+        let inner = self.clone();
+        b.connect_clicked(move |_| {
+            let opened = {
+                let mut open = inner.open.borrow_mut();
+                if open.remove(&item) {
+                    false
+                } else {
+                    open.insert(item)
+                }
+            };
+            inner.refocus.set(opened.then_some(item));
+            // Once the click is done with: the button is part of what is
+            // made again.
+            let inner = inner.clone();
+            glib::idle_add_local_once(move || inner.fill());
+        });
+        b
+    }
+
+    /// What has been said about an item, and the line to say more on, if
+    /// its conversation is open.
+    fn thread(self: &Rc<Self>, item: Item, chat: &[Turn]) -> Option<gtk::Box> {
+        if !self.open.borrow().contains(&item) {
+            return None;
+        }
+        let thread = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        thread.add_css_class("oma-analysis-thread");
+        for turn in chat {
+            let (who, class) = match turn.who {
+                Who::You => ("YOU", "oma-analysis-you"),
+                Who::Claude => ("CLAUDE", "oma-analysis-claude"),
+            };
+            thread.append(&words(who, "oma-analysis-kind"));
+            let said = words(&turn.text, class);
+            said.set_selectable(true);
+            thread.append(&said);
+            if turn.revised {
+                thread.append(&words(
+                    match item {
+                        Item::Suggestion(_) => "Claude changed the suggestion above to its new wording",
+                        Item::Remark(_) => "Claude added a suggested change under this head",
+                    },
+                    "oma-analysis-done",
+                ));
+            }
+        }
+        if self.waiting.get() == Some(item) {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let spinner = gtk::Spinner::new();
+            spinner.set_spinning(true);
+            row.append(&spinner);
+            let thinking = words("Claude is thinking…", "oma-analysis-why");
+            thinking.set_hexpand(true);
+            row.append(&thinking);
+            let hush = small("Stop", "Give up waiting for this answer");
+            let inner = self.clone();
+            hush.connect_clicked(move |_| tell(&inner.on_hush, ()));
+            row.append(&hush);
+            thread.append(&row);
+            return Some(thread);
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let free = self.keyed.get() && self.waiting.get().is_none();
+        let entry = gtk::Entry::builder()
+            .hexpand(true)
+            .placeholder_text(match (self.keyed.get(), self.waiting.get().is_some(), chat.is_empty()) {
+                (false, _, _) => "An API key is needed first",
+                (_, true, _) => "Claude is answering elsewhere",
+                (_, _, true) => "Ask about this, or push back",
+                _ => "Say more",
+            })
+            .sensitive(free)
+            .build();
+        let send = small("Send", "Send this to Claude (Enter)");
+        send.set_sensitive(free);
+        let say = {
+            let (inner, entry) = (self.clone(), entry.clone());
+            move || {
+                let typed = entry.text().trim().to_string();
+                if !typed.is_empty() {
+                    tell(&inner.on_say, (item, typed));
+                }
+            }
+        };
+        {
+            let say = say.clone();
+            entry.connect_activate(move |_| say());
+        }
+        send.connect_clicked(move |_| say());
+        row.append(&entry);
+        row.append(&send);
+        thread.append(&row);
+        if self.refocus.get() == Some(item) {
+            self.refocus.set(None);
+            let entry = entry.clone();
+            glib::idle_add_local_once(move || {
+                entry.grab_focus();
+            });
+        }
+        Some(thread)
+    }
+
+    fn card(self: &Rc<Self>, at: usize, s: &Suggestion, stands: Standing) -> gtk::Box {
+        let i = self;
         let card = gtk::Box::new(gtk::Orientation::Vertical, 5);
         card.add_css_class("oma-analysis-card");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 5);
         if stands != Standing::Open {
-            card.add_css_class("oma-analysis-off");
+            body.add_css_class("oma-analysis-off");
         }
-        let (kind, old) = match s.kind {
-            Kind::Replace => ("IN PLACE OF", s.original.clone()),
-            Kind::InsertAfter => ("AFTER", s.original.clone()),
-        };
-        card.append(&words(kind, "oma-analysis-kind"));
-        let was = words(&old, "oma-analysis-old");
+        body.append(&words(if s.kind == Kind::Replace { "IN PLACE OF" } else { "AFTER" }, "oma-analysis-kind"));
+        let was = words(&s.original, "oma-analysis-old");
         if s.kind == Kind::Replace {
             let struck = pango::AttrList::new();
             struck.insert(pango::AttrInt::new_strikethrough(true));
             was.set_attributes(Some(&struck));
         }
-        card.append(&was);
-        card.append(&words(if s.kind == Kind::Replace { "PUT" } else { "ADD" }, "oma-analysis-kind"));
-        card.append(&words(&s.replacement, "oma-analysis-new"));
-        card.append(&words(&s.reason, "oma-analysis-why"));
+        body.append(&was);
+        body.append(&words(if s.kind == Kind::Replace { "PUT" } else { "ADD" }, "oma-analysis-kind"));
+        body.append(&words(&s.replacement, "oma-analysis-new"));
+        body.append(&words(&s.reason, "oma-analysis-why"));
+        card.append(&body);
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.set_margin_top(2);
@@ -994,10 +1367,14 @@ impl Panel {
                 row.append(&back);
             }
             Standing::Gone => {
-                row.append(&words("The sermon has changed here, so this no longer applies", "oma-analysis-kind"));
+                row.append(&words("No longer applies: the sermon has changed here", "oma-analysis-kind"));
             }
         }
+        row.append(&i.discuss(Item::Suggestion(at), s.chat.len()));
         card.append(&row);
+        if let Some(thread) = i.thread(Item::Suggestion(at), &s.chat) {
+            card.append(&thread);
+        }
         card
     }
 }
@@ -1014,6 +1391,7 @@ mod tests {
             replacement: replacement.to_string(),
             reason: String::new(),
             dismissed: false,
+            chat: Vec::new(),
         }
     }
 
@@ -1125,8 +1503,7 @@ mod tests {
     #[ignore]
     fn the_door_is_reached_and_a_bad_key_is_turned_away() {
         let asked = Asked { model: MODELS[0].0.into(), sermon: "Grace.".into(), ..Asked::default() };
-        let (send, _heard) = mpsc::channel();
-        let (again, why) = ask_once("not-a-key", &asked, &AtomicBool::new(false), &send).unwrap_err();
+        let (again, why) = send_once("not-a-key", &body(&asked), &AtomicBool::new(false), &|_| {}).unwrap_err();
         assert!(!again && why.contains("key was not accepted"), "{why}");
     }
 
@@ -1142,13 +1519,78 @@ mod tests {
         assert!(entry.get_password().is_err());
     }
 
+    fn talked_over() -> Analysis {
+        let mut analysis = Analysis { summary: "Not ready.".into(), ..Analysis::default() };
+        analysis.suggestions.push(suggestion(Kind::Replace, "It grieved him to his heart.", "And it grieved him."));
+        analysis.remarks.push(Remark {
+            area: Area::Doctrine,
+            remark: "Impassibility wants guarding here.".into(),
+            quote: "It grieved him".into(),
+            chat: Vec::new(),
+        });
+        analysis
+    }
+
+    #[test]
+    fn a_conversation_is_sent_with_the_sermon_as_it_stands_and_what_was_said() {
+        let asked = Asked { model: "m".into(), sermon: SERMON.into(), reference: "Genesis 6".into(), ..Asked::default() };
+        let mut analysis = talked_over();
+        assert_eq!(talk_body(&asked, &analysis, Item::Suggestion(0)), None, "nothing has been said yet");
+        analysis.say(Item::Suggestion(0), Turn { who: Who::You, text: "Too curt.".into(), revised: false });
+        let body = talk_body(&asked, &analysis, Item::Suggestion(0)).expect("a request");
+        let sent = body["messages"][0]["content"].as_str().unwrap();
+        assert!(sent.contains("<sermon>\n# The Flood"));
+        assert!(sent.contains("In place of: It grieved him to his heart.\nPut: And it grieved him."));
+        assert!(sent.contains("It has not been made in the sermon."));
+        assert!(sent.contains("<conversation_so_far>\nPreacher: Too curt.\n</conversation_so_far>"));
+        assert!(!sent.contains("Review the sermon."));
+        assert_eq!(talk_body(&asked, &analysis, Item::Suggestion(7)), None);
+    }
+
+    #[test]
+    fn new_wording_for_a_change_becomes_the_change() {
+        let mut analysis = talked_over();
+        analysis.suggestions[0].dismissed = true;
+        let reply: Reply = serde_json::from_str(
+            r#"{"reply":"Fair. Try this.","revision":{"kind":"replace","original":"It grieved him to his heart.","replacement":"And it grieved him, to the heart.","reason":"Keeps the weight."}}"#,
+        )
+        .unwrap();
+        assert!(analysis.answer(Item::Suggestion(0), reply));
+        let s = &analysis.suggestions[0];
+        assert_eq!((s.replacement.as_str(), s.dismissed), ("And it grieved him, to the heart.", false));
+        assert_eq!(s.chat, [Turn { who: Who::Claude, text: "Fair. Try this.".into(), revised: true }]);
+        assert_eq!(analysis.suggestions.len(), 1);
+    }
+
+    #[test]
+    fn new_wording_that_comes_of_a_remark_is_a_change_under_its_head() {
+        let mut analysis = talked_over();
+        let plain: Reply = serde_json::from_str(r#"{"reply":"It stands.","revision":null}"#).unwrap();
+        assert!(analysis.answer(Item::Remark(0), plain));
+        assert_eq!(analysis.suggestions.len(), 1);
+        let reply = Reply {
+            reply: "Here is a clause.".into(),
+            revision: Some(Revision {
+                kind: Kind::InsertAfter,
+                original: "It grieved him to his heart.".into(),
+                replacement: "Not that God suffers as we do.".into(),
+                reason: "Guards it.".into(),
+            }),
+        };
+        assert!(analysis.answer(Item::Remark(0), reply));
+        assert_eq!(analysis.suggestions[1].area, Area::Doctrine);
+        assert_eq!(analysis.remarks[0].chat.iter().map(|t| t.revised).collect::<Vec<_>>(), [false, true]);
+        assert!(!analysis.answer(Item::Remark(9), Reply { reply: String::new(), revision: None }));
+    }
+
     #[test]
     fn an_analysis_is_kept_and_read_back() {
         let dir = std::env::temp_dir().join(format!("omaverse-analysis-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut kept = Analysis { summary: "Ready.".into(), model: "claude-fable-5-2".into(), ..Analysis::default() };
         kept.suggestions.push(suggestion(Kind::InsertAfter, "a", "b"));
-        kept.remarks.push(Remark { area: Area::Doctrine, remark: "Sound.".into(), quote: String::new() });
+        kept.remarks.push(Remark { area: Area::Doctrine, remark: "Sound.".into(), quote: String::new(), chat: Vec::new() });
+        kept.say(Item::Remark(0), Turn { who: Who::You, text: "Is it?".into(), revised: false });
         save(&dir, &kept).unwrap();
         assert_eq!(load(&dir), Some(kept));
         std::fs::remove_dir_all(&dir).unwrap();
