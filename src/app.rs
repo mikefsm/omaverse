@@ -45,7 +45,9 @@ const WATCH_MS: u64 = 1500;
 /// The size a sermon is written at, in points, and how wide its column is,
 /// in characters: Omawrite's twenty pixels and sixty-five characters.
 const WRITE_SIZE: f64 = 15.0;
-const WRITE_COLUMN: i32 = 65;
+/// How many characters wide a sermon's column may be set: narrow, wide and
+/// extra wide, by the names they are kept under.
+const WRITE_COLUMNS: [(&str, &str, i32); 3] = [("narrow", "Narrow", 65), ("wide", "Wide", 90), ("extra", "Extra wide", 120)];
 
 /// What can be set beside a sermon while it is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +60,16 @@ enum Beside {
     File(PathBuf),
     /// The part of the book's outline that is about the passage.
     Outline(PathBuf, String),
+    /// What was marked in the commentaries, as cards to be dragged in.
+    Quotes(PathBuf),
 }
+
+/// What reading notes are called where what goes beside a sermon is chosen.
+const READING_NOTES: &str = "Reading notes";
+/// How large what is beside a sermon is set, in points, until it is changed.
+const BESIDE_SIZE: f64 = 12.5;
+/// How many depths of heading an outline beside a sermon tells apart.
+const OUTLINE_LEVELS: usize = 6;
 
 const CSS: &str = "
 .oma-doc { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
@@ -79,13 +90,14 @@ button.oma-cell:focus { background: alpha(@accent_bg_color, 0.14); }
 button.oma-step-near { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 26pt; font-weight: normal; opacity: 0.35; }
 button.oma-step-near:hover { opacity: 0.7; }
 .oma-step-ask { font-size: 8.5pt; opacity: 0.6; }
-button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
+button.oma-chip-pick { padding: 5px 12px; min-height: 30px; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
-.oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 5px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 8px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
 .oma-wordcount progressbar trough, .oma-wordcount progressbar progress { min-height: 6px; border-radius: 3px; }
 .oma-wordcount { font-family: 'IBM Plex Mono', monospace; font-size: 10.5pt; padding: 3px 10px; border-radius: 8px; background-color: alpha(@window_bg_color, 0.85); color: alpha(@window_fg_color, 0.8); }
 .oma-beside { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
 .oma-home-title { font-size: 26pt; font-weight: 800; }
+.oma-streak { font-size: 44pt; font-weight: 800; }
 .oma-read-heading { font-weight: 700; opacity: 0.7; }
 .oma-read-panel { padding: 10px 28px 12px 28px; border-top: 1px solid alpha(currentColor, 0.15); }
 .oma-read-word { font-size: 20pt; font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; }
@@ -94,7 +106,11 @@ button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }
 .oma-passage { font-weight: 600; }
-.oma-passage-add { min-height: 22px; min-width: 22px; padding: 0; opacity: 0.6; }
+.oma-arrow { opacity: 0.55; }
+.oma-piece { font-size: 10pt; opacity: 0.85; }
+.oma-passage-add { min-height: 28px; min-width: 28px; padding: 0; opacity: 0.7; }
+.oma-coming-bar trough, .oma-coming-bar progress { min-height: 6px; border-radius: 3px; }
+.oma-coming-bar.success progress { background-color: #3a9a5c; }
 .oma-error { color: #e01b24; }
 .oma-badge { font-size: 8pt; opacity: 0.55; letter-spacing: 0.03em;
              border: 1px solid alpha(currentColor, 0.3); border-radius: 4px; padding: 0 4px; }
@@ -142,6 +158,15 @@ pub struct App {
     lib_paths: RefCell<Vec<Option<PathBuf>>>,
     /// Which rows of the sidebar are passages, and the folder each stands for.
     lib_passages: RefCell<Vec<(i32, PathBuf)>>,
+    /// The rows of the sidebar that open and close what is under them, and
+    /// the name each is remembered by.
+    lib_heads: RefCell<Vec<(i32, String)>>,
+    /// For each row of the sidebar, the headings it sits under.
+    lib_under: RefCell<Vec<Vec<String>>>,
+    /// The arrow on each heading, to be turned as it opens and closes.
+    lib_arrows: RefCell<Vec<(String, gtk::Image)>>,
+    /// The headings that are closed.
+    lib_closed: RefCell<std::collections::HashSet<String>>,
     recent: RefCell<Vec<PathBuf>>,
     /// Text lifted out of the buffer by folding, with a mark where it belongs.
     folds: RefCell<Vec<Fold>>,
@@ -194,6 +219,8 @@ pub struct App {
     /// Set while the column is waiting to be put in the middle.
     fitting: Rc<Cell<bool>>,
     write_size: Cell<f64>,
+    /// How many characters wide the sermon's column is.
+    write_column: Cell<i32>,
     write_css: gtk::CssProvider,
     word_count: gtk::Label,
     word_bar: gtk::ProgressBar,
@@ -204,11 +231,18 @@ pub struct App {
     /// The outline, or what is set beside a sermon, at the page's left.
     side_stack: gtk::Stack,
     beside_btn: gtk::ToggleButton,
+    /// Shown only while an outline is open.
+    fold_btn: gtk::Button,
     beside_dd: gtk::DropDown,
     beside_view: gtk::TextView,
     beside_sources: RefCell<Vec<(String, Beside)>>,
     beside_choice: RefCell<String>,
     beside_setting: Cell<bool>,
+    /// How large what is beside a sermon is set, in points.
+    beside_size: Rc<Cell<f64>>,
+    /// The text beside a sermon, or the cards of its reading notes.
+    beside_inner: gtk::Stack,
+    quotes: crate::quotes::Panel,
     home: crate::home::Home,
     /// Set while a text is being fetched for reading, so it is asked for once.
     fetching: Cell<bool>,
@@ -218,6 +252,8 @@ pub struct App {
     fetch_quiet: Cell<bool>,
     reader: crate::reader::Reader,
     planner: crate::planner::Planner,
+    /// Every sermon and its day, a year at a time. See `sermons`.
+    sermons: crate::sermons::Sermons,
     sheet: RefCell<Option<Interlinear>>,
     /// The sheet as it was, for undo. A diagram and an outline keep their own.
     sheet_history: RefCell<crate::interlinear::History>,
@@ -401,17 +437,114 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     beside_view.buffer().create_tag(Some("em"), &[("style", &pango::Style::Italic)]);
     beside_view.buffer().create_tag(Some("underline"), &[("underline", &pango::Underline::Single)]);
     beside_view.buffer().create_tag(Some("code"), &[("family", &"monospace")]);
-    beside_view.buffer().create_tag(Some("outline-top"), &[("weight", &700), ("scale", &1.15)]);
-    beside_view.buffer().create_tag(Some("outline-head"), &[("weight", &700)]);
-    beside_view.buffer().create_tag(Some("outline-body"), &[("scale", &0.92), ("left-margin", &34)]);
+    // An outline beside a sermon: each heading smaller and further in than
+    // the one it is under, and what is written under a heading set flush
+    // beneath it.
+    for level in 0..OUTLINE_LEVELS {
+        let inset = 16 + 12 * level.saturating_sub(1) as i32;
+        let head = gtk::TextTag::builder().name(format!("outline-h{level}")).left_margin(inset).weight(700);
+        let head = match level {
+            0 => head.scale(1.35).pixels_below_lines(10),
+            1 => head.scale(1.12).pixels_above_lines(12).pixels_below_lines(6),
+            2 => head.scale(0.98).pixels_above_lines(20).pixels_below_lines(5),
+            // The smallest are set as labels: small capitals, spaced out.
+            _ => head
+                .scale(0.78)
+                .letter_spacing(1100)
+                .text_transform(pango::TextTransform::Uppercase)
+                .foreground("rgba(140,143,150,1)")
+                .pixels_above_lines(18)
+                .pixels_below_lines(4),
+        };
+        beside_view.buffer().tag_table().add(&head.build());
+        let body = gtk::TextTag::builder()
+            .name(format!("outline-b{level}"))
+            .left_margin(inset)
+            .scale(0.94)
+            .pixels_inside_wrap(2)
+            .pixels_below_lines(7)
+            .build();
+        beside_view.buffer().tag_table().add(&body);
+    }
+    // A hairline across the pane, over each of a section's main headings: a
+    // line of no words, as low as a line can be, with a ground of its own.
+    beside_view.buffer().create_tag(
+        Some("outline-rule"),
+        &[
+            ("size-points", &1.0),
+            ("paragraph-background", &"rgba(140,143,150,0.4)"),
+            ("pixels-above-lines", &22),
+            ("pixels-below-lines", &0),
+        ],
+    );
+    // Made last, so that they are the ones that count where they fall.
+    beside_view.buffer().create_tag(
+        Some("outline-ref"),
+        &[("scale", &0.8), ("weight", &400), ("foreground", &"rgba(140,143,150,1)")],
+    );
+    beside_view.buffer().create_tag(
+        Some("outline-verse"),
+        &[("scale", &0.68), ("weight", &700), ("foreground", &"rgba(140,143,150,1)")],
+    );
     let beside_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
         .child(&beside_view)
         .build();
+    // What is beside a sermon is read at a glance from the page, and how
+    // large that wants to be is the reader's to say.
+    let beside_size = Rc::new(Cell::new(wstate.beside_size.unwrap_or(BESIDE_SIZE).clamp(BESIDE_SIZE * 0.6, BESIDE_SIZE * 2.6)));
+    let beside_css = gtk::CssProvider::new();
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("a display"),
+        &beside_css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+    );
+    let beside_sized = {
+        let (size, css) = (beside_size.clone(), beside_css.clone());
+        move |by: f64| {
+            let to = match by {
+                0.0 => BESIDE_SIZE,
+                by => (size.get() + by).clamp(BESIDE_SIZE * 0.6, BESIDE_SIZE * 2.6),
+            };
+            size.set(to);
+            css.load_from_string(&format!("textview.oma-beside, .oma-quotes {{ font-size: {to:.1}pt; }}"));
+        }
+    };
+    beside_sized(f64::MIN_POSITIVE);
+    let beside_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    beside_bar.set_margin_top(8);
+    beside_bar.set_margin_bottom(4);
+    beside_bar.set_margin_start(8);
+    beside_bar.set_margin_end(8);
+    beside_dd.set_margin_top(0);
+    beside_dd.set_margin_bottom(0);
+    beside_dd.set_margin_start(0);
+    beside_dd.set_margin_end(0);
+    beside_dd.set_hexpand(true);
+    beside_bar.append(&beside_dd);
+    for (icon, tip, by) in [
+        ("zoom-out-symbolic", "Smaller text", -1.0),
+        ("zoom-original-symbolic", "The usual size", 0.0),
+        ("zoom-in-symbolic", "Larger text", 1.0),
+    ] {
+        let b = gtk::Button::from_icon_name(icon);
+        b.set_tooltip_text(Some(tip));
+        b.add_css_class("flat");
+        let sized = beside_sized.clone();
+        b.connect_clicked(move |_| sized(by));
+        beside_bar.append(&b);
+    }
+    // Reading notes are a list of cards and not a page of text, and take
+    // the text's place when they are what is chosen.
+    let quotes = crate::quotes::Panel::new();
+    let beside_inner = gtk::Stack::new();
+    beside_inner.set_vexpand(true);
+    beside_inner.add_named(&beside_scroll, Some("text"));
+    beside_inner.add_named(&quotes.root, Some("quotes"));
     let beside = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    beside.append(&beside_dd);
-    beside.append(&beside_scroll);
+    beside.append(&beside_bar);
+    beside.append(&beside_inner);
     let side_stack = gtk::Stack::new();
     side_stack.add_named(&outline_scroll, Some("outline"));
     side_stack.add_named(&beside, Some("beside"));
@@ -436,6 +569,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     let stepper = Stepper::new();
     let reader = crate::reader::Reader::new();
     let planner = crate::planner::Planner::new();
+    let sermons = crate::sermons::Sermons::new();
     let canvas = Canvas::new();
 
     let stack = gtk::Stack::new();
@@ -447,6 +581,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     stack.add_named(&canvas.root, Some("diagram"));
     stack.add_named(&reader.root, Some("reader"));
     stack.add_named(&planner.root, Some("plan"));
+    stack.add_named(&sermons.root, Some("sermons"));
     stack.set_visible_child_name("empty");
 
     // ---- library sidebar ---------------------------------------------------
@@ -484,7 +619,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     let home_btn = gtk::Button::from_icon_name("go-home-symbolic");
     home_btn.set_tooltip_text(Some("Home: what there is to do today"));
     let plan_btn = gtk::Button::builder().label("Reading plan").hexpand(true).build();
-    plan_btn.set_tooltip_text(Some("The next sitting of the reading plan"));
+    plan_btn.set_tooltip_text(Some("Today's reading from the plan"));
     let read_btn = gtk::Button::builder().label("Read").hexpand(true).build();
     read_btn.set_tooltip_text(Some("Read a text where you left off"));
     let reading_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -495,9 +630,16 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     reading_bar.append(&home_btn);
     reading_bar.append(&plan_btn);
     reading_bar.append(&read_btn);
+    // The sermons, and the days they are for.
+    let sermons_btn = gtk::Button::with_label("Sermons");
+    sermons_btn.set_tooltip_text(Some("Every sermon and its day: the year as a table, and as a wheel"));
+    sermons_btn.set_margin_start(8);
+    sermons_btn.set_margin_end(8);
+    sermons_btn.set_margin_bottom(6);
     lib_scroll.set_vexpand(true);
     let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     side_box.append(&reading_bar);
+    side_box.append(&sermons_btn);
     side_box.append(&lib_scroll);
     sidebar.set_content(Some(&side_box));
 
@@ -567,6 +709,12 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     light_btn.set_tooltip_text(Some("Light"));
     light_btn.set_active(LIGHT.load(std::sync::atomic::Ordering::Relaxed));
 
+    // An outline's sections, all closed at once or all opened.
+    let fold_btn = gtk::Button::from_icon_name("view-list-symbolic");
+    fold_btn.set_tooltip_text(Some("Collapse every section, or open them all (Ctrl+Alt+T)"));
+    fold_btn.set_visible(false);
+    header.pack_end(&fold_btn);
+
     let related_btn = gtk::Button::with_label("Related");
     related_btn.set_tooltip_text(Some("What else covers this passage (Ctrl+R)"));
     related_btn.set_visible(false);
@@ -575,8 +723,18 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     let doc_menu = gio::Menu::new();
     doc_menu.append(Some("Work on this passage…"), Some("win.work-on-passage"));
     doc_menu.append(Some("Library folder…"), Some("win.choose-library"));
+    doc_menu.append(Some("Print…"), Some("win.print"));
     doc_menu.append(Some("Export as PDF…"), Some("win.export-pdf"));
+    doc_menu.append(Some("Export as Word (.docx)…"), Some("win.export-docx"));
+    doc_menu.append(Some("Export as RTF…"), Some("win.export-rtf"));
+    doc_menu.append(Some("Import reading notes (CSV)…"), Some("win.import-notes"));
     doc_menu.append(Some("Rename…"), Some("win.rename-open"));
+    // How wide a sermon is written.
+    let width_menu = gio::Menu::new();
+    for (name, label, _) in WRITE_COLUMNS {
+        width_menu.append(Some(label), Some(&format!("win.write-width::{name}")));
+    }
+    doc_menu.append_submenu(Some("Sermon width"), &width_menu);
     doc_menu.append(Some("Move to Trash…"), Some("win.trash-open"));
     let doc_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -641,6 +799,10 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         last_removal: RefCell::new(None),
         lib_paths: RefCell::new(Vec::new()),
         lib_passages: RefCell::new(Vec::new()),
+        lib_heads: RefCell::new(Vec::new()),
+        lib_under: RefCell::new(Vec::new()),
+        lib_arrows: RefCell::new(Vec::new()),
+        lib_closed: RefCell::new(wstate.library_closed.iter().cloned().collect()),
         recent: RefCell::new(wstate.recent.clone()),
         folds: RefCell::new(Vec::new()),
         clipboard: RefCell::new(None),
@@ -657,6 +819,12 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         history_dirty: Cell::new(false),
         fitting: Rc::new(Cell::new(false)),
         write_size: Cell::new(wstate.write_size.unwrap_or(WRITE_SIZE)),
+        write_column: Cell::new(
+            WRITE_COLUMNS
+                .iter()
+                .find(|(name, _, _)| wstate.write_width.as_deref() == Some(*name))
+                .map_or(WRITE_COLUMNS[0].2, |(_, _, wide)| *wide),
+        ),
         write_css: gtk::CssProvider::new(),
         word_count: word_count.clone(),
         word_bar: word_bar.clone(),
@@ -665,17 +833,22 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         doc_scroll: doc_scroll.clone(),
         side_stack: side_stack.clone(),
         beside_btn: beside_btn.clone(),
+        fold_btn: fold_btn.clone(),
         beside_dd: beside_dd.clone(),
         beside_view: beside_view.clone(),
         beside_sources: RefCell::new(Vec::new()),
         beside_choice: RefCell::new(wstate.beside_choice.clone().unwrap_or_default()),
         beside_setting: Cell::new(false),
+        beside_size: beside_size.clone(),
+        beside_inner: beside_inner.clone(),
+        quotes,
         home,
         fetching: Cell::new(false),
         fetch_queue: RefCell::new(Vec::new()),
         fetch_quiet: Cell::new(false),
         reader,
         planner,
+        sermons,
         sheet: RefCell::new(None),
         sheet_history: RefCell::new(Default::default()),
         canvas,
@@ -826,6 +999,14 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let library = app.cfg.borrow().outline_dir.clone();
         app.reader.set_library(&library);
         app.planner.set_library(&library);
+        app.sermons.set_library(&library);
+        let a = app.clone();
+        sermons_btn.connect_clicked(move |_| a.show_sermons());
+        let a = app.clone();
+        app.sermons.connect_ask(move |ask| match ask {
+            crate::sermons::Ask::Details(dir) => a.sermon_details(&dir),
+            crate::sermons::Ask::Open(dir) => a.create_piece(&dir, Piece::Sermon),
+        });
         let a = app.clone();
         home_btn.connect_clicked(move |_| a.show_home());
         // However the window comes to have nothing open, the home page is
@@ -1170,7 +1351,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                     glib::Propagation::Stop
                 }
                 gdk::Key::p | gdk::Key::P => {
-                    a.export_pdf();
+                    // Ctrl+P prints; with Shift it writes a PDF instead.
+                    a.export_pdf(!state.contains(gdk::ModifierType::SHIFT_MASK));
                     glib::Propagation::Stop
                 }
                 // Undo belongs here, at the window, rather than on the text
@@ -1271,6 +1453,25 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             }
         });
     }
+    {
+        // The width of a sermon's column, one of three, and remembered.
+        let now = WRITE_COLUMNS
+            .iter()
+            .find(|(_, _, wide)| *wide == app.write_column.get())
+            .map_or(WRITE_COLUMNS[0].0, |(name, _, _)| *name);
+        let action =
+            gio::SimpleAction::new_stateful("write-width", Some(glib::VariantTy::STRING), &now.to_variant());
+        let a = app.clone();
+        action.connect_activate(move |action, chosen| {
+            let Some(name) = chosen.and_then(|v| v.str()) else { return };
+            let Some((_, _, wide)) = WRITE_COLUMNS.iter().find(|(n, _, _)| *n == name) else { return };
+            action.set_state(&name.to_variant());
+            a.write_column.set(*wide);
+            a.fit_column();
+            a.save_window_state();
+        });
+        window.add_action(&action);
+    }
     add_path_action(&window, "passage-details", {
         let a = app.clone();
         move |dir| a.sermon_details(&dir)
@@ -1315,8 +1516,63 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     });
     add_action(&window, "export-pdf", {
         let a = app.clone();
-        move || a.export_pdf()
+        move || a.export_pdf(false)
     });
+    add_action(&window, "print", {
+        let a = app.clone();
+        move || a.export_pdf(true)
+    });
+    add_action(&window, "export-docx", {
+        let a = app.clone();
+        move || a.export_words("docx")
+    });
+    add_action(&window, "export-rtf", {
+        let a = app.clone();
+        move || a.export_words("rtf")
+    });
+    add_action(&window, "import-notes", {
+        let a = app.clone();
+        move || a.import_notes()
+    });
+    {
+        // A note chosen in the list goes where the caret is.
+        let a = app.clone();
+        app.quotes.connect_pick(move |id| {
+            let at = a.buffer.iter_at_mark(&a.buffer.get_insert()).offset() as usize;
+            a.set_quote(&id, at);
+        });
+        // And one dragged onto the page goes where it is let go: after the
+        // paragraph under the pointer, which the caret follows to show it.
+        let drop = gtk::DropTarget::new(crate::quotes::Dragged::static_type(), gdk::DragAction::COPY);
+        let under = |a: &App, x: f64, y: f64| {
+            let (bx, by) = a.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+            a.view.iter_at_location(bx, by).unwrap_or_else(|| a.buffer.end_iter())
+        };
+        let a = app.clone();
+        drop.connect_motion(move |_, x, y| {
+            if !a.writing.get() {
+                return gdk::DragAction::empty();
+            }
+            let mut at = under(&a, x, y);
+            if !at.ends_line() {
+                at.forward_to_line_end();
+            }
+            a.buffer.place_cursor(&at);
+            gdk::DragAction::COPY
+        });
+        let a = app.clone();
+        drop.connect_drop(move |_, value, x, y| {
+            let Ok(dragged) = value.get::<crate::quotes::Dragged>() else { return false };
+            if !a.writing.get() {
+                return false;
+            }
+            let at = under(&a, x, y).offset() as usize;
+            a.set_quote(&dragged.0, at);
+            a.view.grab_focus();
+            true
+        });
+        app.view.add_controller(drop);
+    }
     add_action(&window, "make-diagram", {
         let a = app.clone();
         move || a.make_diagram()
@@ -1324,6 +1580,10 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     {
         let a = app.clone();
         to_diagram.connect_clicked(move |_| a.make_diagram());
+    }
+    {
+        let a = app.clone();
+        fold_btn.connect_clicked(move |_| a.toggle_all());
     }
     {
         let a = app.clone();
@@ -1369,7 +1629,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     // Ctrl+I, not Ctrl+Shift+N: a two-modifier accelerator never fires here,
     // the same reason redo had to be handled by hand.
     gapp.set_accels_for_action("win.new-interlinear", &["<Primary>i", "<Meta>i"]);
-    gapp.set_accels_for_action("win.export-pdf", &["<Primary>p", "<Meta>p"]);
+    gapp.set_accels_for_action("win.print", &["<Primary>p", "<Meta>p"]);
+    gapp.set_accels_for_action("win.export-pdf", &["<Primary><Shift>p", "<Meta><Shift>p"]);
     gapp.set_accels_for_action("win.open-outline", &["<Primary>o", "<Meta>o"]);
     gapp.set_accels_for_action("win.close", &["<Primary>w", "<Primary>q", "<Meta>w", "<Meta>q"]);
     gapp.set_accels_for_action("win.undo", &["<Primary>z", "<Meta>z"]);
@@ -1388,6 +1649,11 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             if a.dirty_style.get() {
                 a.dirty_style.set(false);
                 a.restyle();
+                // A note taken out of the sermon, or typed into it, is seen
+                // in the list of them as soon as it is on the page.
+                if a.writing.get() && a.beside_inner.visible_child_name().as_deref() == Some("quotes") {
+                    a.quotes.mark(&a.text());
+                }
             }
             if a.dirty_cursor.get() {
                 a.dirty_cursor.set(false);
@@ -1513,7 +1779,7 @@ fn apply_theme(provider: &gtk::CssProvider) {
 
 fn load_css() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(CSS);
+    provider.load_from_string(&format!("{CSS}{}", crate::quotes::CSS));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -3404,6 +3670,7 @@ impl App {
         // A sermon is written as a page, not worked as an outline.
         let sermon = path.file_name().is_some_and(|n| n == "Sermon.md");
         self.set_writing(passage::folder_of(path).filter(|_| sermon).as_deref());
+        self.fold_btn.set_visible(!self.writing.get());
         *self.dstate.borrow_mut() = state::load_doc_state(path);
         *self.selected.borrow_mut() = None;
         self.set_text(&src);
@@ -4495,8 +4762,10 @@ impl App {
                 // Reading is kept in the Library, so it changes with it.
                 me.reader.set_library(&dir);
                 me.planner.set_library(&dir);
+                me.sermons.set_library(&dir);
                 let showing = me.stack.visible_child_name();
                 match showing.as_deref() {
+                    Some("sermons") => me.sermons.show(),
                     Some("plan") => me.planner.show(),
                     Some("reader") => me.reader.resume(),
                     _ => {}
@@ -4784,10 +5053,11 @@ impl App {
         let view = self.view.clone();
         let scroll = self.doc_scroll.clone();
         let fitting = self.fitting.clone();
+        let column = self.write_column.get();
         glib::timeout_add_local_once(Duration::from_millis(30), move || {
             fitting.set(false);
             if view.has_css_class("oma-write") {
-                fit_column(&view, &scroll);
+                fit_column(&view, &scroll, column);
             }
         });
     }
@@ -4802,13 +5072,58 @@ impl App {
             (!buffer.has_selection()).then(|| (insert.line() as usize, insert.line_offset() as usize));
         let (start, end) = buffer.bounds();
         buffer.remove_all_tags(&start, &end);
+        let character = self.view.create_pango_layout(Some("0")).pixel_size().0.max(1);
+        let hangs = crate::writer::hangs(&text);
         for (n, (line, raw)) in crate::writer::paint(&text, caret).iter().zip(text.lines()).enumerate() {
             let Some(line_start) = buffer.iter_at_line(n as i32) else { continue };
+            // A list item that runs on begins its next lines under its words,
+            // not back at the margin. The face is of one width, so how far
+            // that is can be counted in characters.
+            if let Some((marker, room)) = hangs.get(n).copied().flatten() {
+                let hang = marker + room;
+                // Room let in after a count shorter than its neighbours', so
+                // that the words of every item in the list begin in line. It
+                // is put on the space that ends the count.
+                if room > 0 && marker > 0 {
+                    let name = format!("w-room-{room}");
+                    let spacing = room as i32 * character * pango::SCALE;
+                    let table = buffer.tag_table();
+                    match table.lookup(&name) {
+                        Some(tag) if tag.letter_spacing() != spacing => tag.set_letter_spacing(spacing),
+                        Some(_) => {}
+                        None => {
+                            table.add(&gtk::TextTag::builder().name(&name).letter_spacing(spacing).build());
+                        }
+                    }
+                    let (mut from, mut to) = (line_start, line_start);
+                    from.forward_chars(marker as i32 - 1);
+                    to.forward_chars(marker as i32);
+                    buffer.apply_tag_by_name(&name, &from, &to);
+                }
+                let name = format!("w-hang-{hang}");
+                let indent = -(hang as i32 * character);
+                let table = buffer.tag_table();
+                match table.lookup(&name) {
+                    Some(tag) if tag.indent() != indent => tag.set_indent(indent),
+                    Some(_) => {}
+                    None => {
+                        table.add(&gtk::TextTag::builder().name(&name).indent(indent).build());
+                    }
+                }
+                let mut line_end = line_start;
+                line_end.forward_to_line_end();
+                buffer.apply_tag_by_name(&name, &line_start, &line_end);
+            }
             let at = |offset: usize| {
                 let mut it = line_start;
                 it.forward_chars(offset as i32);
                 it
             };
+            if line.runs.iter().any(|run| run.look == crate::writer::Look::Prompt) {
+                let mut line_end = line_start;
+                line_end.forward_to_line_end();
+                buffer.apply_tag_by_name("w-prompt-ground", &line_start, &line_end);
+            }
             for run in &line.runs {
                 use crate::writer::Look;
                 let tag = match run.look {
@@ -4820,6 +5135,7 @@ impl App {
                     Look::Code => "code",
                     Look::Strike => "w-strike",
                     Look::Quote => "w-quote",
+                    Look::Prompt => "w-prompt",
                     Look::Link => "w-link",
                     Look::Note => "note",
                     Look::Hidden => "marker",
@@ -4930,6 +5246,7 @@ impl App {
             }
             gdk::Key::x | gdk::Key::X if ctrl && shift => Some(writer::toggle_wrap(&text, start, end, "~~")),
             gdk::Key::k | gdk::Key::K if ctrl && !shift => Some(writer::link(&text, start, end)),
+            gdk::Key::m | gdk::Key::M if ctrl && shift => Some(writer::toggle_prompt(&text, start)),
             _ => None,
         };
         if let Some(edit) = edit {
@@ -4958,6 +5275,98 @@ impl App {
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
+    }
+
+    /// The folder of the passage whose document is open.
+    fn open_passage(&self) -> Option<PathBuf> {
+        self.path.borrow().as_deref().and_then(passage::folder_of)
+    }
+
+    /// Put a reading note into the sermon after the paragraph at `at`, as a
+    /// quotation with its footnote, in one step that undo takes back.
+    fn set_quote(&self, id: &str, at: usize) {
+        if !self.writing.get() {
+            return;
+        }
+        let Some(dir) = self.open_passage() else { return };
+        let notes = crate::quotes::load(&crate::quotes::file_in(&dir));
+        let Some(note) = notes.iter().find(|n| n.id == id) else { return };
+        let text = self.text();
+        let (changed, caret) = crate::quotes::set_in(&text, at, note);
+        // Only what is new is written: the page up to there is left be.
+        let same = text.chars().zip(changed.chars()).take_while(|(a, b)| a == b).count();
+        self.writer_edit(crate::writer::Edit {
+            from: same,
+            to: text.chars().count(),
+            text: changed.chars().skip(same).collect(),
+            select: (caret, caret),
+        });
+        self.quotes.show(notes, &self.text());
+    }
+
+    /// Bring reading notes in from a spreadsheet, for the passage that is
+    /// open. Those it has already are passed over.
+    fn import_notes(self: &Rc<Self>) {
+        let Some(dir) = self.open_passage() else {
+            self.toasts.add_toast(adw::Toast::new("Open something of the passage the notes are for first"));
+            return;
+        };
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Spreadsheet (CSV)"));
+        filter.add_suffix("csv");
+        filters.append(&filter);
+        let downloads = glib::user_special_dir(glib::UserDirectory::Downloads).map(gio::File::for_path);
+        let dialog = gtk::FileDialog::builder()
+            .title("Import reading notes")
+            .accept_label("Import")
+            .filters(&filters)
+            .default_filter(&filter)
+            .modal(true)
+            .build();
+        if let Some(downloads) = &downloads {
+            dialog.set_initial_folder(Some(downloads));
+        }
+        let me = self.clone();
+        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let Some(chosen) = res.ok().and_then(|f| f.path()) else { return };
+            let read = std::fs::read_to_string(&chosen)
+                .map_err(|e| e.to_string())
+                .and_then(|text| crate::quotes::read_csv(&text));
+            let new = match read {
+                Ok(new) => new,
+                Err(e) => {
+                    me.toasts.add_toast(adw::Toast::new(&format!("Could not import — {e}")));
+                    return;
+                }
+            };
+            let file = crate::quotes::file_in(&dir);
+            let mut kept = crate::quotes::load(&file);
+            let found = new.len();
+            let added = crate::quotes::merge(&mut kept, new);
+            if added > 0 {
+                if let Err(e) = crate::quotes::save(&file, &kept) {
+                    eprintln!("omaverse: could not keep the notes in {}: {e}", file.display());
+                    me.toasts.add_toast(adw::Toast::new(&format!("Could not keep the notes — {e}")));
+                    return;
+                }
+            }
+            let said = match (added, found - added) {
+                (0, _) => "Nothing new: every note was here already".to_string(),
+                (n, 0) => format!("Imported {n} notes"),
+                (n, old) => format!("Imported {n} notes; {old} were here already"),
+            };
+            // They are what is beside the sermon from now on: shown at once
+            // if a sermon of this passage is open, and when one next is.
+            *me.beside_choice.borrow_mut() = READING_NOTES.to_string();
+            let open = me.writing.get() && me.open_passage().as_deref() == Some(dir.as_path());
+            let said = if open { said } else { format!("{said}. Open the sermon to see them beside it") };
+            me.toasts.add_toast(adw::Toast::new(&said));
+            if open {
+                me.fill_beside(&dir);
+                me.beside_btn.set_active(true);
+            }
+        });
     }
 
     /// Find what there is in a passage's folder to set beside its sermon.
@@ -5003,6 +5412,10 @@ impl App {
         }
         english.extend(texts);
         english.extend(files);
+        let notes = crate::quotes::file_in(dir);
+        if notes.exists() {
+            english.push((READING_NOTES.to_string(), Beside::Quotes(notes)));
+        }
 
         self.beside_setting.set(true);
         let labels: Vec<&str> = english.iter().map(|(label, _)| label.as_str()).collect();
@@ -5031,6 +5444,12 @@ impl App {
         let shown = self.beside_btn.is_active() && source.is_some();
         self.side_stack.set_visible(shown);
         let Some(source) = source.filter(|_| shown) else { return };
+        if let Beside::Quotes(path) = &source {
+            self.quotes.show(crate::quotes::load(path), &self.text());
+            self.beside_inner.set_visible_child_name("quotes");
+            return;
+        }
+        self.beside_inner.set_visible_child_name("text");
 
         let buffer = self.beside_view.buffer();
         buffer.set_text("");
@@ -5040,20 +5459,29 @@ impl App {
             Beside::File(path) => {
                 buffer.insert(&mut end, &std::fs::read_to_string(path).unwrap_or_default());
             }
+            Beside::Quotes(_) => {}
             Beside::Outline(path, reference) => {
                 let lines = Reference::parse(reference).and_then(|wanted| {
                     crate::writer::outline_of(&std::fs::read_to_string(path).unwrap_or_default(), &wanted)
                 });
+                // What is written under a heading is set as far in as it is.
+                let mut level = 0;
                 for (depth, line) in lines.unwrap_or_default() {
+                    let from = end.offset();
                     match depth {
-                        // Each heading is set in by how far down it is.
                         Some(depth) => {
-                            let tag = if depth == 0 { "outline-top" } else { "outline-head" };
-                            let inset = "\u{2003}".repeat(depth.saturating_sub(1));
-                            buffer.insert_with_tags_by_name(&mut end, &inset, &[tag]);
-                            insert_marked(&buffer, &mut end, &line, tag);
+                            level = depth.min(OUTLINE_LEVELS - 1);
+                            if level == 1 {
+                                buffer.insert_with_tags_by_name(&mut end, "\n", &["outline-rule"]);
+                            }
+                            let from = end.offset();
+                            insert_marked(&buffer, &mut end, &line, &format!("outline-h{level}"));
+                            quiet_reference(&buffer, from, end.offset());
                         }
-                        None => insert_marked(&buffer, &mut end, &line, "outline-body"),
+                        None => {
+                            insert_marked(&buffer, &mut end, &line, &format!("outline-b{level}"));
+                            quiet_verses(&buffer, from, end.offset());
+                        }
                     }
                 }
             }
@@ -5107,8 +5535,16 @@ impl App {
             .and_then(|now| now.format("%Y-%m-%d").ok())
             .map(|s| s.to_string())
             .unwrap_or_default();
-        let reading =
-            self.planner.summary().map(|(summary, fraction, next)| Reading { summary, fraction, next });
+        let (verses, streak, longest, done_today) = self.planner.record().unwrap_or_default();
+        let reading = self.planner.summary().map(|(summary, fraction, next)| Reading {
+            summary,
+            fraction,
+            next,
+            verses,
+            streak,
+            longest,
+            done_today,
+        });
 
         let root = self.cfg.borrow().outline_dir.clone();
         let mut coming = Vec::new();
@@ -5117,6 +5553,13 @@ impl App {
                 // The sermon itself, if it has been begun, and otherwise
                 // whatever there is of the passage.
                 let sermon = worked.dir.join(crate::passage::Piece::Sermon.file_name());
+                // How far along it is, if it has been begun and has a length
+                // to come to.
+                let progress = worked.passage.word_goal.and_then(|goal| {
+                    let words = crate::writer::word_count(&std::fs::read_to_string(&sermon).ok()?);
+                    let (said, part) = crate::passage::progress(words, Some(goal));
+                    (words > 0).then_some((said, part?))
+                });
                 let open = match sermon.exists() {
                     true => sermon,
                     false => match worked.entries.first() {
@@ -5136,6 +5579,7 @@ impl App {
                         },
                         detail: detail.join("  ·  "),
                         open: open.clone(),
+                        progress: progress.clone(),
                     });
                 }
             }
@@ -5173,6 +5617,26 @@ impl App {
             })
             .collect();
         self.home.fill(&Page { reading, coming, recent }, &today);
+    }
+
+    /// Show the sermon manager in place of a document.
+    fn show_sermons(&self) {
+        self.dismiss_removal_offer();
+        if self.path.borrow().is_some() {
+            self.save_doc();
+            self.save_state();
+            self.dirty_doc.set(false);
+            self.dirty_state.set(false);
+        }
+        self.close_document();
+        self.details_bar.set_visible(false);
+        self.libbox.unselect_all();
+        self.reader.save();
+        self.sermons.show();
+        self.stack.set_visible_child_name("sermons");
+        self.wtitle.set_title("Sermons");
+        self.wtitle.set_subtitle("");
+        self.window.set_title(Some("Sermons — Omaverse"));
     }
 
     /// Show the reading plan, or the reader, in place of a document.
@@ -5346,6 +5810,7 @@ impl App {
         self.step_btn.set_active(false);
         self.step_btn.set_visible(false);
         self.related_btn.set_visible(false);
+        self.fold_btn.set_visible(false);
         self.folds.borrow_mut().clear();
         *self.disk_stamp.borrow_mut() = None;
         self.conflict.set(false);
@@ -5377,7 +5842,7 @@ impl App {
         let said = sermon.details();
         if let Some(label) = self.details_bar.child().and_downcast::<gtk::Label>() {
             label.set_text(if said.is_empty() {
-                "No series, dates or tags yet — click to add them"
+                "No series, dates, readings or tags yet — click to add them"
             } else {
                 &said
             });
@@ -5418,6 +5883,18 @@ impl App {
             .input_purpose(gtk::InputPurpose::Number)
             .build();
         column.append(&goal);
+
+        column.append(&caption("Scripture readings"));
+        let old_reading = gtk::Entry::builder()
+            .text(found.ot_reading.as_deref().unwrap_or(""))
+            .placeholder_text("Old Testament — Isaiah 9:1-7")
+            .build();
+        column.append(&old_reading);
+        let new_reading = gtk::Entry::builder()
+            .text(found.nt_reading.as_deref().unwrap_or(""))
+            .placeholder_text("New Testament — Luke 1:26-38")
+            .build();
+        column.append(&new_reading);
 
         column.append(&caption("Preached"));
         let dlg = adw::AlertDialog::new(
@@ -5609,6 +6086,7 @@ impl App {
                 .collect();
             current.set_details(&series.text(), passage::read_tags(&tags.text()), preached);
             current.word_goal = passage::read_goal(&goal.text());
+            current.set_readings(&old_reading.text(), &new_reading.text());
             match current.save(&dir) {
                 Ok(()) => {
                     me.refresh_library();
@@ -6059,12 +6537,13 @@ impl App {
 
     /// Ask for paper and orientation, then where to put it. Every kind of
     /// document can be printed; what differs is how it is laid out.
-    fn export_pdf(self: &Rc<Self>) {
+    /// Ask what paper, and then either write a PDF or print.
+    fn export_pdf(self: &Rc<Self>, print: bool) {
         if self.path.borrow().is_none() {
-            self.wtitle.set_subtitle("Nothing open to export");
+            self.wtitle.set_subtitle(if print { "Nothing open to print" } else { "Nothing open to export" });
             return;
         }
-        let dlg = adw::AlertDialog::new(Some("Export as PDF"), None);
+        let dlg = adw::AlertDialog::new(Some(if print { "Print" } else { "Export as PDF" }), None);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
         column.set_margin_top(6);
 
@@ -6089,7 +6568,7 @@ impl App {
         }
         dlg.set_extra_child(Some(&column));
         dlg.add_response("cancel", "Cancel");
-        dlg.add_response("export", "Export");
+        dlg.add_response("export", if print { "Print…" } else { "Export" });
         dlg.set_response_appearance("export", adw::ResponseAppearance::Suggested);
         dlg.set_default_response(Some("export"));
         dlg.set_close_response("cancel");
@@ -6102,9 +6581,104 @@ impl App {
             let paper = pdfout::Paper::all()[paper.selected() as usize];
             let turn = pdfout::Orientation::all()[turn.selected() as usize];
             me.last_paper.set(paper as u8 as usize);
-            me.choose_pdf_path(pdfout::Sheet::new(paper, turn));
+            match print {
+                true => me.print(pdfout::Sheet::new(paper, turn)),
+                false => me.choose_pdf_path(pdfout::Sheet::new(paper, turn)),
+            }
         });
         dlg.present(Some(&self.window));
+    }
+
+    /// Print what is open: it is set on paper as it would be exported, and
+    /// that is handed to the printer the print dialog is told to use.
+    fn print(self: &Rc<Self>, sheet: pdfout::Sheet) {
+        let set = state::state_dir().join("print.pdf");
+        if let Some(dir) = set.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = self.set_on_paper(&set, sheet) {
+            eprintln!("omaverse: could not set the page for printing: {e}");
+            self.toasts.add_toast(adw::Toast::new(&format!("Could not print — {e}")));
+            return;
+        }
+        let dialog = gtk::PrintDialog::new();
+        dialog.set_title("Print");
+        dialog.set_modal(true);
+        let me = self.clone();
+        dialog.print_file(Some(&self.window), None, &gio::File::for_path(&set), gio::Cancellable::NONE, move |done| {
+            match done {
+                Ok(()) => me.toasts.add_toast(adw::Toast::new("Sent to the printer")),
+                // Closing the dialog is not a failure, and says nothing.
+                Err(e) if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) => {}
+                Err(e) => {
+                    eprintln!("omaverse: could not print: {e}");
+                    me.toasts.add_toast(adw::Toast::new(&format!("Could not print — {e}")));
+                }
+            }
+        });
+    }
+
+    /// Write a sermon out for a word processor: as RTF, or as Word's `.docx`.
+    fn export_words(self: &Rc<Self>, kind: &'static str) {
+        if !self.writing.get() {
+            self.toasts.add_toast(adw::Toast::new("Only a sermon can be exported for a word processor"));
+            return;
+        }
+        let stem = self
+            .path
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "sermon".to_string());
+        let named = if kind == "docx" { "Word document" } else { "Rich Text" };
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some(named));
+        filter.add_suffix(kind);
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::builder()
+            .title(format!("Export as {named}"))
+            .accept_label("Export")
+            .initial_folder(&self.chooser_start_dir())
+            .initial_name(format!("{stem}.{kind}"))
+            .filters(&filters)
+            .default_filter(&filter)
+            .modal(true)
+            .build();
+        let me = self.clone();
+        dialog.save(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let Some(chosen) = res.ok().and_then(|f| f.path()) else { return };
+            let path = match chosen.extension().is_some_and(|e| e == kind) {
+                true => chosen,
+                false => PathBuf::from(format!("{}.{kind}", chosen.to_string_lossy())),
+            };
+            let full = me.full_text();
+            let (title, about) = me.sermon_head(&full);
+            let sermon = crate::wordout::read(&full, &title, &about);
+            let bytes = match kind {
+                "docx" => crate::wordout::docx(&sermon),
+                _ => crate::wordout::rtf(&sermon).into_bytes(),
+            };
+            match crate::atomic_write(&path, &bytes) {
+                Ok(()) => me.toasts.add_toast(adw::Toast::new(&format!("Exported {}", me.pretty(&path)))),
+                Err(e) => {
+                    eprintln!("omaverse: could not export {}: {e}", path.display());
+                    me.toasts.add_toast(adw::Toast::new(&format!("Could not export — {e}")));
+                }
+            }
+        });
+    }
+
+    /// What goes at the head of a sermon on paper: its name, and what is
+    /// recorded of it.
+    fn sermon_head(&self, full: &str) -> (String, Vec<String>) {
+        let title = crate::parse::parse(full).title.unwrap_or_default();
+        let passage = self.path.borrow().as_deref().and_then(passage::folder_of).and_then(|dir| Passage::load(&dir));
+        let about = match &passage {
+            Some(p) => vec![p.reference.clone(), p.details()],
+            None => Vec::new(),
+        };
+        (title, about)
     }
 
     fn choose_pdf_path(self: &Rc<Self>, sheet: pdfout::Sheet) {
@@ -6145,17 +6719,32 @@ impl App {
             PathBuf::from(format!("{text}.pdf"))
         };
 
-        let written = if let Some(doc) = self.sheet.borrow().as_ref() {
+        let written = self.set_on_paper(&path, sheet);
+        self.say_written(&path, written);
+    }
+
+    /// Set whatever is open on paper, as a PDF, and say how many pages.
+    fn set_on_paper(&self, path: &Path, sheet: pdfout::Sheet) -> Result<usize, gtk::cairo::Error> {
+        let path = path.to_path_buf();
+        if let Some(doc) = self.sheet.borrow().as_ref() {
             pdfout::export_interlinear(&path, doc, sheet)
         } else if let Some(doc) = self.canvas.take() {
             pdfout::export_diagram(&path, &doc, sheet)
+        } else if self.writing.get() {
+            // A sermon is set to be preached from, with what is recorded of
+            // it at the head of its first page.
+            let full = self.full_text();
+            let (title, about) = self.sermon_head(&full);
+            pdfout::export_sermon(&path, &full, &title, &about, sheet)
         } else {
             // Folding is for reading, not for printing: the whole outline goes.
             let full = self.full_text();
             let title = crate::parse::parse(&full).title.unwrap_or_default();
             pdfout::export_outline(&path, &full, &title, sheet)
-        };
+        }
+    }
 
+    fn say_written(&self, path: &Path, written: Result<usize, gtk::cairo::Error>) {
         match written {
             Ok(pages) => {
                 let leaves = if pages == 1 { "page" } else { "pages" };
@@ -6316,6 +6905,7 @@ impl App {
         self.step_btn.set_active(false);
         self.step_btn.set_visible(false);
         self.related_btn.set_visible(true);
+        self.fold_btn.set_visible(false);
         *self.path.borrow_mut() = Some(path.clone());
         self.record_stamp(path);
         self.conflict.set(false);
@@ -6390,6 +6980,7 @@ impl App {
         self.to_sheet.set_visible(false);
         self.rows_btn.set_visible(true);
         self.related_btn.set_visible(true);
+        self.fold_btn.set_visible(false);
         self.stack.set_visible_child_name("interlinear");
         self.split.set_show_sidebar(true);
 
@@ -6415,10 +7006,14 @@ impl App {
         }
         let mut paths: Vec<Option<PathBuf>> = Vec::new();
         let mut passages: Vec<(i32, PathBuf)> = Vec::new();
+        let mut heads: Vec<(i32, String)> = Vec::new();
+        let mut under: Vec<Vec<String>> = Vec::new();
+        let mut arrows: Vec<(String, gtk::Image)> = Vec::new();
         let groups = library::scan(&self.cfg.borrow().outline_dir);
 
         if groups.is_empty() {
             paths.push(None);
+            under.push(Vec::new());
             self.libbox.append(&plain_row(
                 &format!(
                     "No documents in\n{}\n\nPick another folder from the document menu.",
@@ -6429,17 +7024,31 @@ impl App {
             ));
         }
         for g in groups {
+            // What a book holds sits under its name, a step in; what is in no
+            // book starts at the edge.
+            let mut above: Vec<String> = Vec::new();
             if let Some(name) = &g.name {
+                let key = format!("book:{name}");
+                let (row, arrow) = group_row(&name.to_uppercase());
+                heads.push((paths.len() as i32, key.clone()));
+                arrows.push((key.clone(), arrow));
                 paths.push(None);
-                self.libbox.append(&plain_row(&name.to_uppercase(), &["oma-group"], false));
+                under.push(Vec::new());
+                self.libbox.append(&row);
+                above.push(key);
             }
+            let level = above.len() as i32;
             for e in &g.entries {
                 paths.push(Some(e.path.clone()));
-                self.libbox.append(&entry_row(&e.title, Some(e.kind), false));
+                under.push(above.clone());
+                self.libbox.append(&entry_row(&e.title, Some(e.kind), level));
             }
             for worked in &g.passages {
+                let key = worked.dir.to_string_lossy().to_string();
                 passages.push((paths.len() as i32, worked.dir.clone()));
+                heads.push((paths.len() as i32, key.clone()));
                 paths.push(None);
+                under.push(above.clone());
                 // Under a book the verses are enough; a passage in no book
                 // has to say which book it means.
                 let label = match &g.name {
@@ -6449,13 +7058,20 @@ impl App {
                         None => worked.passage.reference.clone(),
                     },
                 };
-                self.libbox.append(&passage_row(&label, &worked.dir, &worked.passage.details()));
+                let (row, arrow) = passage_row(&label, &worked.dir, &worked.passage.details(), level);
+                arrows.push((key.clone(), arrow));
+                self.libbox.append(&row);
+                let mut within = above.clone();
+                within.push(key);
                 for e in &worked.entries {
                     paths.push(Some(e.path.clone()));
+                    under.push(within.clone());
                     // By what it is, not by its own title: that is the
                     // passage's reference, which the heading above already says.
                     let piece = passage::piece_label(&e.path);
-                    self.libbox.append(&entry_row(&piece, None, true));
+                    let row = entry_row(&piece, None, level + 1);
+                    row.add_css_class("oma-piece");
+                    self.libbox.append(&row);
                 }
             }
         }
@@ -6467,22 +7083,63 @@ impl App {
             .cloned()
             .collect();
         if !outside.is_empty() {
+            let key = "recent".to_string();
+            let (row, arrow) = group_row("RECENT");
+            heads.push((paths.len() as i32, key.clone()));
+            arrows.push((key.clone(), arrow));
             paths.push(None);
-            self.libbox.append(&plain_row("RECENT", &["oma-group"], false));
+            under.push(Vec::new());
+            self.libbox.append(&row);
             for p in outside {
-                let row = entry_row(&library::title_of(&p), library::kind_of(&p), false);
+                let row = entry_row(&library::title_of(&p), library::kind_of(&p), 1);
                 row.set_tooltip_text(Some(&self.pretty(&p)));
                 paths.push(Some(p));
+                under.push(vec![key.clone()]);
                 self.libbox.append(&row);
             }
         }
         *self.lib_paths.borrow_mut() = paths;
         *self.lib_passages.borrow_mut() = passages;
+        *self.lib_heads.borrow_mut() = heads;
+        *self.lib_under.borrow_mut() = under;
+        *self.lib_arrows.borrow_mut() = arrows;
+        self.fold_library();
+        // A sermon's day may be what changed.
+        if self.stack.visible_child_name().as_deref() == Some("sermons") {
+            self.sermons.refresh();
+        }
+    }
+
+    /// Show the rows of the sidebar that are under nothing closed, and turn
+    /// each heading's arrow the way it now stands.
+    fn fold_library(&self) {
+        let closed = self.lib_closed.borrow();
+        for (index, under) in self.lib_under.borrow().iter().enumerate() {
+            if let Some(row) = self.libbox.row_at_index(index as i32) {
+                row.set_visible(!under.iter().any(|key| closed.contains(key)));
+            }
+        }
+        for (key, arrow) in self.lib_arrows.borrow().iter() {
+            arrow.set_icon_name(Some(if closed.contains(key) { "pan-end-symbolic" } else { "pan-down-symbolic" }));
+        }
     }
 
     fn on_library_activated(self: &Rc<Self>, row: &gtk::ListBoxRow) {
         let idx = row.index();
         if idx < 0 {
+            return;
+        }
+        // A heading opens and closes what is under it.
+        let head = self.lib_heads.borrow().iter().find(|(index, _)| *index == idx).map(|(_, key)| key.clone());
+        if let Some(key) = head {
+            {
+                let mut closed = self.lib_closed.borrow_mut();
+                if !closed.remove(&key) {
+                    closed.insert(key);
+                }
+            }
+            self.fold_library();
+            self.save_window_state();
             return;
         }
         let Some(path) = self.lib_paths.borrow().get(idx as usize).cloned().flatten() else {
@@ -6663,7 +7320,17 @@ kept, so neither is lost.",
             last_file: self.path.borrow().clone(),
             recent: self.recent.borrow().clone(),
             write_size: Some(self.write_size.get()),
+            write_width: WRITE_COLUMNS
+                .iter()
+                .find(|(_, _, wide)| *wide == self.write_column.get())
+                .map(|(name, _, _)| name.to_string()),
             beside_open: Some(self.beside_btn.is_active()),
+            beside_size: Some(self.beside_size.get()),
+            library_closed: {
+                let mut closed: Vec<String> = self.lib_closed.borrow().iter().cloned().collect();
+                closed.sort();
+                closed
+            },
             light: Some(LIGHT.load(std::sync::atomic::Ordering::Relaxed)),
             beside_choice: Some(self.beside_choice.borrow().clone()).filter(|c| !c.is_empty()),
         });
@@ -6718,16 +7385,33 @@ fn triangle(cr: &gtk4::cairo::Context, x: f64, y: f64, open: bool) {
     cr.close_path();
 }
 
-/// A document in the sidebar. An interlinear and the diagram made from it carry
-/// the same reference, so the kind is spelled out beside the title rather than
-/// left to be guessed.
-fn entry_row(title: &str, kind: Option<library::Kind>, nested: bool) -> gtk::ListBoxRow {
+/// How far each step down the Library is set in, and the room an arrow takes
+/// with the gap after it.
+const LIB_STEP: i32 = 16;
+const LIB_ARROW: i32 = 18;
+
+/// The arrow on a heading of the Library, `level` steps in.
+fn lib_arrow(level: i32) -> gtk::Image {
+    let arrow = gtk::Image::from_icon_name("pan-down-symbolic");
+    arrow.set_pixel_size(12);
+    arrow.set_margin_start(4 + level * LIB_STEP);
+    arrow.set_margin_end(LIB_ARROW - 12);
+    arrow.add_css_class("oma-arrow");
+    arrow
+}
+
+/// A document in the sidebar, `level` steps in: its name stands under the
+/// name of the heading it belongs to. An interlinear and the diagram made from
+/// it carry the same reference, so the kind is spelled out beside the title
+/// rather than left to be guessed.
+fn entry_row(title: &str, kind: Option<library::Kind>, level: i32) -> gtk::ListBoxRow {
+    let nested = level > 1;
     let label = gtk::Label::builder()
         .label(title)
         .xalign(0.0)
         .hexpand(true)
         .ellipsize(pango::EllipsizeMode::End)
-        .margin_start(if nested { 28 } else { 12 })
+        .margin_start(4 + level * LIB_STEP + LIB_ARROW)
         .margin_top(if nested { 4 } else { 6 })
         .margin_bottom(if nested { 4 } else { 6 })
         .build();
@@ -6749,15 +7433,14 @@ fn entry_row(title: &str, kind: Option<library::Kind>, nested: bool) -> gtk::Lis
     row
 }
 
-/// A passage in the Library: its verses, and a + for starting the next piece
-/// of work on it.
-fn passage_row(label: &str, dir: &Path, details: &str) -> gtk::ListBoxRow {
+/// A passage in the Library: its verses, an arrow that opens and closes what
+/// has been made for it, and a + for starting the next piece of work on it.
+fn passage_row(label: &str, dir: &Path, details: &str, level: i32) -> (gtk::ListBoxRow, gtk::Image) {
     let name = gtk::Label::builder()
         .label(label)
         .xalign(0.0)
         .hexpand(true)
         .ellipsize(pango::EllipsizeMode::End)
-        .margin_start(12)
         .build();
     name.add_css_class("oma-passage");
     // Pointing at a passage says what is recorded about its sermon.
@@ -6792,16 +7475,37 @@ fn passage_row(label: &str, dir: &Path, details: &str) -> gtk::ListBoxRow {
     add.add_css_class("flat");
     add.add_css_class("oma-passage-add");
 
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let arrow = lib_arrow(level);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     line.set_margin_end(6);
-    line.set_margin_top(4);
+    line.set_margin_top(3);
+    line.set_margin_bottom(3);
+    line.append(&arrow);
     line.append(&name);
     line.append(&add);
     let row = gtk::ListBoxRow::new();
     row.set_child(Some(&line));
+    // Pressing it opens and closes it; it is not itself a document.
     row.set_selectable(false);
-    row.set_activatable(false);
-    row
+    (row, arrow)
+}
+
+/// The name of a book, or of another gathering of documents, with an arrow
+/// that opens and closes what is under it.
+fn group_row(text: &str) -> (gtk::ListBoxRow, gtk::Image) {
+    let label = gtk::Label::builder().label(text).xalign(0.0).hexpand(true).build();
+    label.add_css_class("oma-group");
+    let arrow = lib_arrow(0);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    line.set_margin_end(12);
+    line.set_margin_top(8);
+    line.set_margin_bottom(4);
+    line.append(&arrow);
+    line.append(&label);
+    let row = gtk::ListBoxRow::new();
+    row.set_child(Some(&line));
+    row.set_selectable(false);
+    (row, arrow)
 }
 
 fn plain_row(text: &str, classes: &[&str], wrap: bool) -> gtk::ListBoxRow {
@@ -6828,15 +7532,18 @@ fn count_descendants(n: &crate::model::Node) -> usize {
     n.children.len() + n.children.iter().map(count_descendants).sum::<usize>()
 }
 
-/// Put a sermon's column in the middle of the room there is: sixty-five
-/// characters wide, or as near as the window allows.
-fn fit_column(view: &gtk::TextView, scroll: &gtk::ScrolledWindow) {
+/// Put a sermon's column in the middle of the room there is: as many
+/// characters wide as was chosen, or as near as the window allows.
+fn fit_column(view: &gtk::TextView, scroll: &gtk::ScrolledWindow, wide: i32) {
     let width = scroll.width();
     if width <= 0 {
         return;
     }
     let character = view.create_pango_layout(Some("0")).pixel_size().0.max(1);
-    let column = (character * WRITE_COLUMN).min((width - character * 20).max(360)).min((width - 48).max(0));
+    // A narrow column keeps a good margin either side; a wider one was asked
+    // for, and may run nearer the edge.
+    let spare = if wide <= WRITE_COLUMNS[0].2 { character * 20 } else { character * 4 };
+    let column = (character * wide).min((width - spare).max(360)).min((width - 48).max(0));
     let side = ((width - column) / 2).max(12);
     if view.left_margin() != side {
         view.set_left_margin(side);
@@ -6884,4 +7591,47 @@ fn insert_marked(buffer: &gtk::TextBuffer, end: &mut gtk::TextIter, line: &str, 
         at = to;
     }
     buffer.insert_with_tags_by_name(end, "\n", &[base]);
+}
+
+/// The text of a line that has just been put into a buffer, without its end.
+fn line_put(buffer: &gtk::TextBuffer, from: i32, to: i32) -> Vec<char> {
+    let text = buffer.text(&buffer.iter_at_offset(from), &buffer.iter_at_offset(to), false);
+    text.trim_end_matches('\n').chars().collect()
+}
+
+/// Set the verses a heading ends with back from its name: `— 1:2-2:3`.
+fn quiet_reference(buffer: &gtk::TextBuffer, from: i32, to: i32) {
+    let line: String = line_put(buffer, from, to).into_iter().collect();
+    let Some((_, name)) = crate::reference::in_title(&line) else { return };
+    if name.is_empty() || !line.starts_with(&name) {
+        return;
+    }
+    let start = from + name.chars().count() as i32;
+    let end = from + line.trim_end().chars().count() as i32;
+    buffer.apply_tag_by_name("outline-ref", &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+}
+
+/// Make the verse numbers in a line of scripture small: a number, or a
+/// chapter and verse, tied to the word after it by a space that does not break.
+fn quiet_verses(buffer: &gtk::TextBuffer, from: i32, to: i32) {
+    let chars = line_put(buffer, from, to);
+    let mut at = 0;
+    while at < chars.len() {
+        if !chars[at].is_ascii_digit() || (at > 0 && chars[at - 1].is_alphanumeric()) {
+            at += 1;
+            continue;
+        }
+        let mut end = at;
+        while end < chars.len() && (chars[end].is_ascii_digit() || chars[end] == ':') {
+            end += 1;
+        }
+        if chars.get(end) == Some(&'\u{a0}') {
+            buffer.apply_tag_by_name(
+                "outline-verse",
+                &buffer.iter_at_offset(from + at as i32),
+                &buffer.iter_at_offset(from + end as i32),
+            );
+        }
+        at = end.max(at + 1);
+    }
 }

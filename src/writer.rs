@@ -33,6 +33,8 @@ pub enum Look {
     Link,
     /// The words a note is attached to.
     Note,
+    /// A prompt: something for the preacher to do, not to say.
+    Prompt,
     /// The markers of emphasis and of a link, out of sight until the caret
     /// comes to them.
     Hidden,
@@ -66,6 +68,68 @@ fn fence(line: &str) -> Option<(char, usize)> {
     (run >= 3 && !(mark == '`' && trimmed[run..].contains('`'))).then_some((mark, run))
 }
 
+/// What marks a quotation as a prompt: a note to the preacher -- pause here,
+/// show the map -- that is on the page and is not said. It is a callout, as
+/// other Markdown programs write them, and so is read by them as a quotation.
+pub const PROMPT: &str = "[!prompt]";
+
+/// Where a prompt's words begin on the line that opens it, past its `>` and
+/// its label; nothing for any other line.
+pub fn prompt_opens(line: &str) -> Option<usize> {
+    let chars: Vec<char> = line.chars().collect();
+    let lead = chars.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+    if chars.get(lead) != Some(&'>') {
+        return None;
+    }
+    let label = lead + 1 + chars[lead + 1..].iter().take_while(|c| **c == ' ').count();
+    let said: String = chars[label..].iter().take(PROMPT.len()).collect();
+    if !said.eq_ignore_ascii_case(PROMPT) {
+        return None;
+    }
+    let end = label + PROMPT.len();
+    Some(end + chars[end..].iter().take_while(|c| **c == ' ').count())
+}
+
+/// For each line of a page, whether it is part of a prompt: the line that
+/// opens one, and the quoted lines that follow it without a break.
+pub fn prompts(text: &str) -> Vec<bool> {
+    let mut within = false;
+    text.lines()
+        .map(|line| {
+            let quoted = line.trim_start().starts_with('>');
+            within = quoted && (within || prompt_opens(line).is_some());
+            within
+        })
+        .collect()
+}
+
+/// Ctrl+Shift+M: make the paragraph the caret is in a prompt, or, if it is
+/// one, an ordinary paragraph again.
+pub fn toggle_prompt(text: &str, caret: usize) -> Edit {
+    let chars: Vec<char> = text.chars().collect();
+    let caret = caret.min(chars.len());
+    let (from, to) = (line_start(&chars, caret), line_end(&chars, caret));
+    let line: String = chars[from..to].iter().collect();
+    let lead = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+    let (new, shift): (String, isize) = match prompt_opens(&line) {
+        Some(words) => {
+            let kept: String = line.chars().take(lead).chain(line.chars().skip(words)).collect();
+            (kept, -((words - lead) as isize))
+        }
+        None => {
+            // A quotation is given the label; anything else, the whole mark.
+            let rest: String = line.chars().skip(lead).collect();
+            let body = rest.strip_prefix('>').map(|r| r.trim_start()).unwrap_or(&rest);
+            let made = format!("{}> {PROMPT} {body}", " ".repeat(lead));
+            let grown = made.chars().count() as isize - line.chars().count() as isize;
+            (made, grown)
+        }
+    };
+    let at = (caret as isize + shift).max((from + lead) as isize) as usize;
+    let at = at.min(from + new.chars().count());
+    Edit { from, to, text: new, select: (at, at) }
+}
+
 /// A line of three or more `-`, `*` or `_`, with or without spaces between:
 /// a rule across the page, not a list and not emphasis.
 fn is_rule(line: &str) -> bool {
@@ -91,10 +155,317 @@ fn list_marker(chars: &[char]) -> Option<usize> {
             }
             at += 1;
         }
+        // A list within a list is counted in letters, `a.`, or in Roman
+        // numerals, `iv.`. Only one set in from the margin is taken for one:
+        // at the margin, `a. ` may as well be the start of a sentence.
+        Some(c) if lead > 0 && c.is_ascii_lowercase() => {
+            let run = chars[at..].iter().take_while(|c| c.is_ascii_lowercase()).count();
+            let roman = run <= 7 && chars[at..at + run].iter().all(|c| "ivxlc".contains(*c));
+            if run > 1 && !roman {
+                return None;
+            }
+            at += run;
+            if !matches!(chars.get(at), Some('.' | ')')) {
+                return None;
+            }
+            at += 1;
+        }
         _ => return None,
     }
     let spaces = chars[at..].iter().take_while(|c| **c == ' ' || **c == '\t').count();
     (spaces > 0).then_some(at + spaces)
+}
+
+/// How many characters in the lines of a paragraph are to begin once they
+/// run on: under the words of a list item, past its bullet or its count, and
+/// under the first line of anything set in beneath one.
+pub fn hang(line: &str) -> Option<usize> {
+    let chars: Vec<char> = line.chars().collect();
+    if blank(&chars) {
+        return None;
+    }
+    if !is_rule(line) {
+        if let Some(end) = list_marker(&chars) {
+            return Some(end);
+        }
+    }
+    let lead = chars.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+    (lead > 0).then_some(lead)
+}
+
+/// The lists of a page: for each line that is an item, which list it is an
+/// item of; the longest bullet or count in each list; and the lines that are
+/// code, where nothing is a list.
+fn lists(lines: &[Vec<char>]) -> (Vec<Option<usize>>, Vec<usize>, Vec<bool>) {
+    // The lists open above the line in hand: how far in each is, and which
+    // of the lists met so far it is.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    // The longest bullet or count in each list, and the list each line is in.
+    let mut longest: Vec<usize> = Vec::new();
+    let mut list_of: Vec<Option<usize>> = vec![None; lines.len()];
+    let mut fenced: Option<(char, usize)> = None;
+    let mut skip = vec![false; lines.len()];
+    for (n, line) in lines.iter().enumerate() {
+        let raw: String = line.iter().collect();
+        // Code is set as it is written.
+        match (fenced, fence(&raw)) {
+            (Some((mark, run)), Some((m, r))) if m == mark && r >= run => fenced = None,
+            (None, Some(found)) => fenced = Some(found),
+            (None, None) => {}
+            _ => {}
+        }
+        if fenced.is_some() || fence(&raw).is_some() {
+            skip[n] = true;
+            continue;
+        }
+        if blank(line) {
+            continue;
+        }
+        let column = columns(line);
+        while open.last().is_some_and(|(c, _)| *c > column) {
+            open.pop();
+        }
+        let item = list_marker(line).filter(|_| !is_rule(&raw));
+        let Some(end) = item else {
+            // Words at the depth of a list, and not of it, are its end.
+            if open.last().is_some_and(|(c, _)| *c == column) {
+                open.pop();
+            }
+            continue;
+        };
+        let lead = line.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+        let list = match open.last() {
+            Some((c, list)) if *c == column => *list,
+            _ => {
+                longest.push(0);
+                open.push((column, longest.len() - 1));
+                longest.len() - 1
+            }
+        };
+        longest[list] = longest[list].max(end - lead);
+        list_of[n] = Some(list);
+    }
+    (list_of, longest, skip)
+}
+
+/// Every item of every list on a page: which list it is in, how many
+/// characters in it begins, and where its bullet or count ends.
+pub fn list_items(text: &str) -> Vec<Option<(usize, usize, usize)>> {
+    let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
+    let (list_of, _, _) = lists(&lines);
+    lines
+        .iter()
+        .zip(list_of)
+        .map(|(line, list)| {
+            let lead = line.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+            Some((list?, lead, list_marker(line)?))
+        })
+        .collect()
+}
+
+/// For every line of a page, how its paragraph is to be set: how many
+/// characters in its lines begin once they run on, and how many characters of
+/// room are to be let in after its bullet or count. The items of one list do
+/// not all have counts of one length -- `i.` and `iii.`, `9.` and `10.` -- and
+/// the room is what makes their words begin in line with one another all the
+/// same.
+pub fn hangs(text: &str) -> Vec<Option<(usize, usize)>> {
+    let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
+    let (list_of, longest, skip) = lists(&lines);
+    lines
+        .iter()
+        .enumerate()
+        .map(|(n, line)| {
+            if skip[n] {
+                return None;
+            }
+            let raw: String = line.iter().collect();
+            let end = hang(&raw)?;
+            let Some(list) = list_of[n] else { return Some((end, 0)) };
+            let lead = line.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+            Some((end, longest[list] - (end - lead)))
+        })
+        .collect()
+}
+
+/// How the items of an ordered list are counted: in numbers at the margin,
+/// in letters a step in, in Roman numerals a step further, and round again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Count {
+    Number,
+    Letter,
+    Roman,
+}
+
+impl Count {
+    fn at(depth: usize) -> Count {
+        match depth % 3 {
+            0 => Count::Number,
+            1 => Count::Letter,
+            _ => Count::Roman,
+        }
+    }
+
+    fn write(self, number: u64) -> String {
+        let number = number.max(1);
+        match self {
+            Count::Number => number.to_string(),
+            Count::Letter => {
+                // a to z, and then aa, ab.
+                let mut left = number;
+                let mut out = Vec::new();
+                while left > 0 {
+                    left -= 1;
+                    out.push((b'a' + (left % 26) as u8) as char);
+                    left /= 26;
+                }
+                out.iter().rev().collect()
+            }
+            Count::Roman => {
+                let mut left = number.min(399);
+                let mut out = String::new();
+                for (value, mark) in
+                    [(100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+                {
+                    while left >= value {
+                        out.push_str(mark);
+                        left -= value;
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    fn read(self, body: &str) -> Option<u64> {
+        match self {
+            Count::Number => body.parse().ok(),
+            Count::Letter => body.chars().try_fold(0u64, |sum, c| {
+                c.is_ascii_lowercase().then(|| sum * 26 + (c as u64 - 'a' as u64 + 1))
+            }),
+            Count::Roman => {
+                let values: Option<Vec<u64>> = body
+                    .chars()
+                    .map(|c| match c {
+                        'i' => Some(1),
+                        'v' => Some(5),
+                        'x' => Some(10),
+                        'l' => Some(50),
+                        'c' => Some(100),
+                        _ => None,
+                    })
+                    .collect();
+                let values = values.filter(|v| !v.is_empty())?;
+                Some((0..values.len()).fold(0i64, |sum, n| {
+                    let less = values.get(n + 1).is_some_and(|next| *next > values[n]);
+                    sum + if less { -(values[n] as i64) } else { values[n] as i64 }
+                }) as u64)
+            }
+        }
+    }
+}
+
+/// An item of an ordered list: where its count begins, the count itself,
+/// and where the count ends, which is where its `.` or `)` stands.
+fn ordered(line: &[char]) -> Option<(usize, String, usize)> {
+    list_marker(line)?;
+    let lead = line.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+    let body: String = line[lead..].iter().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (!body.is_empty()).then(|| (lead, body.clone(), lead + body.chars().count()))
+}
+
+/// What comes after an item counted in letters or Roman numerals. An `i.`
+/// may be either; which is told by how its list began, with `a.` or with `i.`.
+fn next_lettered(chars: &[char], from: usize, marker: &str) -> Option<String> {
+    let body: String = marker.chars().take_while(|c| c.is_ascii_lowercase()).collect();
+    if body.is_empty() {
+        return None;
+    }
+    let column = columns(&chars[from..]);
+    let mut first = body.clone();
+    let mut at = from;
+    while at > 0 {
+        let start = line_start(chars, at - 1);
+        let line = &chars[start..at - 1];
+        at = start;
+        if blank(line) || columns(line) > column {
+            continue;
+        }
+        if columns(line) < column {
+            break;
+        }
+        match ordered(line) {
+            Some((_, above, _)) if above.chars().all(|c| c.is_ascii_lowercase()) => first = above,
+            _ => break,
+        }
+    }
+    let count = if first == "i" {
+        Count::Roman
+    } else if first == "a" || body.chars().count() == 1 {
+        Count::Letter
+    } else {
+        Count::Roman
+    };
+    Some(format!("{}{}", count.write(count.read(&body)? + 1), &marker[body.len()..]))
+}
+
+/// The lines of the list that these lines are part of: its items, the lines
+/// set in under them, and the blank lines between.
+fn list_block(lines: &[Vec<char>], first: usize, last: usize) -> (usize, usize) {
+    let belongs = |line: &Vec<char>| {
+        line[0].is_whitespace() || (list_marker(line).is_some() && !is_rule(&line.iter().collect::<String>()))
+    };
+    let (mut top, mut bottom) = (first, last);
+    while let Some(above) = (0..top).rev().find(|n| !blank(&lines[*n])) {
+        if !belongs(&lines[above]) {
+            break;
+        }
+        top = above;
+    }
+    while let Some(below) = (bottom + 1..lines.len()).find(|n| !blank(&lines[*n])) {
+        if !belongs(&lines[below]) {
+            break;
+        }
+        bottom = below;
+    }
+    (top, bottom)
+}
+
+/// Count the ordered items of a list afresh: each in the way of its depth,
+/// and each one more than the item before it at that depth.
+fn renumber(lines: &mut [Vec<char>]) {
+    // What is open above the line in hand: how far in, and the count it has
+    // reached, or nothing for an item with a bullet.
+    let mut open: Vec<(usize, Option<u64>)> = Vec::new();
+    for line in lines.iter_mut() {
+        if blank(line) || list_marker(line).is_none() || is_rule(&line.iter().collect::<String>()) {
+            continue;
+        }
+        let column = columns(line);
+        while open.last().is_some_and(|(c, _)| *c > column) {
+            open.pop();
+        }
+        let before = open.last().filter(|(c, _)| *c == column).map(|(_, count)| *count);
+        if before.is_some() {
+            open.pop();
+        }
+        let Some((lead, body, end)) = ordered(line) else {
+            open.push((column, None));
+            continue;
+        };
+        let depth = open.iter().filter(|(_, count)| count.is_some()).count();
+        let number = match before {
+            Some(Some(count)) => count + 1,
+            // A list at the margin may begin where it was told to.
+            _ if depth == 0 => body.parse().unwrap_or(1),
+            _ => 1,
+        };
+        open.push((column, Some(number)));
+        let mut counted: Vec<char> = line[..lead].to_vec();
+        counted.extend(Count::at(depth).write(number).chars());
+        counted.extend_from_slice(&line[end..]);
+        *line = counted;
+    }
 }
 
 /// Work out how every line of a document is drawn. The caret is a line and a
@@ -103,6 +474,7 @@ pub fn paint(text: &str, caret: Option<(usize, usize)>) -> Vec<Painted> {
     let mut out = Vec::new();
     let mut in_front = text.lines().next().is_some_and(|l| l.trim_end() == "---");
     let mut open: Option<(char, usize)> = None;
+    let prompted = prompts(text);
 
     for (n, raw) in text.lines().enumerate() {
         let chars: Vec<char> = raw.chars().collect();
@@ -151,8 +523,11 @@ pub fn paint(text: &str, caret: Option<(usize, usize)>) -> Vec<Painted> {
             if chars.get(end) == Some(&' ') {
                 end += 1;
             }
+            // A prompt's label is part of its mark.
+            let end = prompt_opens(raw).unwrap_or(end);
+            let prompt = prompted.get(n).copied().unwrap_or(false);
             runs.push(Paint { from: 0, to: end, look: Look::Marker });
-            runs.push(Paint { from: end, to: chars.len(), look: Look::Quote });
+            runs.push(Paint { from: end, to: chars.len(), look: if prompt { Look::Prompt } else { Look::Quote } });
         } else if let Some(end) = list_marker(&chars) {
             runs.push(Paint { from: 0, to: end, look: Look::Marker });
         }
@@ -342,7 +717,7 @@ pub fn smart_return(text: &str, start: usize, end: usize, soft: bool) -> Edit {
         let digits = marker.chars().take_while(|c| c.is_ascii_digit()).count();
         let next = match marker[..digits].parse::<u64>() {
             Ok(number) => format!("{}{}", number + 1, &marker[digits..]),
-            Err(_) => marker.to_string(),
+            Err(_) => next_lettered(&chars, from, marker).unwrap_or_else(|| marker.to_string()),
         };
         return Edit::insert(start, end, &format!("\n{indent}{next} "));
     }
@@ -419,11 +794,49 @@ pub fn indent_list(text: &str, start: usize, end: usize, outdent: bool) -> Optio
                 return line.iter().collect();
             }
             let lead = line.iter().take_while(|c| **c == ' ' || **c == '\t').count();
-            let rest: String = line[lead..].iter().collect();
-            format!("{}{rest}", " ".repeat((columns(line) as isize + step).max(0) as usize))
+            let mut rest: String = line[lead..].iter().collect();
+            let column = (columns(line) as isize + step).max(0) as usize;
+            // Letters are read as a count only away from the margin, so an
+            // item coming out to it is given a number before it gets there.
+            if let (0, Some((_, body, end))) = (column, ordered(line)) {
+                if body.parse::<u64>().is_err() {
+                    rest = format!("1{}", line[end..].iter().collect::<String>());
+                }
+            }
+            format!("{}{rest}", " ".repeat(column))
         })
         .collect();
     let new = moved.join("\n");
+    // An ordered list is counted again, so that an item gone deeper is `a.`
+    // and those it left behind close up.
+    if lines.iter().any(|line| ordered(line).is_some()) {
+        let before: Vec<Vec<char>> = text.split('\n').map(|l| l.chars().collect()).collect();
+        let first = chars[..from].iter().filter(|c| **c == '\n').count();
+        let last = first + lines.len() - 1;
+        let mut after = before.clone();
+        for (n, line) in moved.iter().enumerate() {
+            after[first + n] = line.chars().collect();
+        }
+        let (top, bottom) = list_block(&after, first, last);
+        renumber(&mut after[top..=bottom]);
+        let offset = |lines: &[Vec<char>], n: usize| lines[..n].iter().map(|l| l.len() + 1).sum::<usize>();
+        let select = if start == end {
+            // The caret stays in its word, counted from the end of its line.
+            let from_end = (from + lines[0].len()).saturating_sub(start);
+            let begins = offset(&after, first);
+            let at = begins + after[first].len().saturating_sub(from_end);
+            (at, at)
+        } else {
+            (offset(&after, first), offset(&after, last) + after[last].len())
+        };
+        let block: Vec<String> = after[top..=bottom].iter().map(|l| l.iter().collect()).collect();
+        return Some(Edit {
+            from: offset(&before, top),
+            to: offset(&before, bottom) + before[bottom].len(),
+            text: block.join("\n"),
+            select,
+        });
+    }
     let grown = new.chars().count() as isize - (to - from) as isize;
     let select = if start == end {
         // The caret stays in its word.
@@ -502,11 +915,16 @@ pub fn link(text: &str, start: usize, end: usize) -> Edit {
 }
 
 /// How many words there are to be said: the frontmatter is not among
-/// them, and neither are the headings, which are the page's signposts.
+/// them, and neither are the headings, which are the page's signposts, nor
+/// the prompts, which are for the preacher alone.
 pub fn word_count(text: &str) -> usize {
     let mut in_front = text.lines().next().is_some_and(|l| l.trim_end() == "---");
     let mut count = 0;
+    let prompted = prompts(text);
     for (n, line) in text.lines().enumerate() {
+        if prompted[n] || is_note(line) {
+            continue;
+        }
         if in_front {
             if n > 0 && line.trim_end() == "---" {
                 in_front = false;
@@ -517,9 +935,30 @@ pub fn word_count(text: &str) -> usize {
         if (1..=6).contains(&hashes) && line.chars().nth(hashes).is_none_or(char::is_whitespace) {
             continue;
         }
-        count += line.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
+        count += without_calls(line).split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
     }
     count
+}
+
+/// Is this line a footnote, as it is written at the foot of the file:
+/// `[^n1]: where the words are from`? A footnote is read and not said.
+fn is_note(line: &str) -> bool {
+    line.trim_start().strip_prefix("[^").and_then(|rest| rest.split_once("]:")).is_some_and(|(id, _)| {
+        !id.is_empty() && !id.contains(char::is_whitespace)
+    })
+}
+
+/// A line without the marks that call its footnotes, which are not words.
+fn without_calls(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("[^") {
+        let Some(end) = rest[at..].find(']').filter(|end| !rest[at..at + end].contains(char::is_whitespace)) else { break };
+        out.push_str(&rest[..at]);
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 // ---- what is set beside the page -------------------------------------------
@@ -750,6 +1189,97 @@ mod tests {
         assert_eq!(indent_list("just words", 3, 3, false), None);
         assert_eq!(indent_list("- - -", 1, 1, false), None);
         assert_eq!(indent_list("```\n- x", 6, 6, false), None);
+    }
+
+    #[test]
+    fn an_ordered_list_within_a_list_is_lettered() {
+        // Tab makes the second item the first of a list of its own, and the
+        // third closes up behind it.
+        let text = "1. one\n2. two\n3. three";
+        let edit = indent_list(text, 13, 13, false).unwrap();
+        assert_eq!(apply(text, &edit), "1. one\n    a. two\n2. three");
+        assert_eq!(edit.select, (17, 17), "the caret stays in its word");
+        // Shift+Tab brings it back to a number.
+        let nested = "1. one\n    a. two\n2. three";
+        let edit = indent_list(nested, 17, 17, true).unwrap();
+        assert_eq!(apply(nested, &edit), text);
+        assert_eq!(edit.select, (13, 13));
+        // A step further in is counted in Roman numerals.
+        let deep = "1. one\n    a. two\n    b. three";
+        assert_eq!(apply(deep, &indent_list(deep, 30, 30, false).unwrap()), "1. one\n    a. two\n        i. three");
+        // Bullets are left as they are, and so is a list under one.
+        let bullets = "- one\n- two";
+        assert_eq!(apply(bullets, &indent_list(bullets, 8, 8, false).unwrap()), "- one\n    - two");
+        // A list elsewhere on the page is not touched.
+        let two = "1. a\n2. b\n\nWords.\n\n5. e\n6. f";
+        assert_eq!(apply(two, &indent_list(two, 8, 8, false).unwrap()), "1. a\n    a. b\n\nWords.\n\n5. e\n6. f");
+    }
+
+    #[test]
+    fn return_carries_letters_and_numerals_on() {
+        let text = "1. one\n    a. two";
+        assert_eq!(apply(text, &smart_return(text, 17, 17, false)), "1. one\n    a. two\n    b. ");
+        let roman = "1. one\n    a. two\n        i. three";
+        assert_eq!(apply(roman, &smart_return(roman, 34, 34, false)), format!("{roman}\n        ii. "));
+        // An `i.` that follows `h.` is a letter.
+        let letters = "1. x\n    h. eight\n    i. nine";
+        assert_eq!(apply(letters, &smart_return(letters, 30, 30, false)), format!("{letters}\n    j. "));
+        assert_eq!(Count::Roman.write(14), "xiv");
+        assert_eq!(Count::Roman.read("xiv"), Some(14));
+        assert_eq!(Count::Letter.write(27), "aa");
+        // At the margin a letter is a word, not a count.
+        assert_eq!(list_marker(&"a. word".chars().collect::<Vec<_>>()), None);
+    }
+
+    #[test]
+    fn a_list_item_runs_on_under_its_own_words() {
+        assert_eq!(hang("1. one"), Some(3));
+        assert_eq!(hang("    a. two"), Some(7));
+        assert_eq!(hang("- three"), Some(2));
+        assert_eq!(hang("    said under an item"), Some(4));
+        assert_eq!(hang("Plain words."), None);
+        assert_eq!(hang("- - -"), None);
+        assert_eq!(hang("   "), None);
+    }
+
+    #[test]
+    fn the_items_of_a_list_begin_their_words_in_line() {
+        let text = "1. one\n    a. two\n        i. three\n        ii. four\n        iii. five\n    b. six\n        i. seven\n\nWords.\n\n9. nine\n10. ten";
+        let set = hangs(text);
+        // `i.` is let two characters of room, and `ii.` one, to match `iii.`.
+        assert_eq!(set[2], Some((11, 2)));
+        assert_eq!(set[3], Some((12, 1)));
+        assert_eq!(set[4], Some((13, 0)));
+        // A list further on is its own, though it is as deep.
+        assert_eq!(set[6], Some((11, 0)));
+        assert_eq!((set[1], set[5]), (Some((7, 0)), Some((7, 0))));
+        assert_eq!(set[8], None);
+        // And so with numbers: nine and ten.
+        assert_eq!((set[10], set[11]), (Some((3, 1)), Some((4, 0))));
+    }
+
+    #[test]
+    fn a_prompt_is_marked_and_is_not_counted() {
+        let text = "Said aloud here.\n\n> [!prompt] Pause. Let it sit.\n> Then go on.\n\n> A quotation, which is said.\n";
+        assert_eq!(prompts(text), [false, false, true, true, false, false]);
+        assert_eq!(word_count(text), 8, "three, and the quotation's five");
+        // Nor is a footnote, or the mark that calls it.
+        assert_eq!(word_count("Said here [^n1] and here.[^luther8]\n\n[^n1]: Not said at all.\n[^luther8]: Nor this.\n"), 4);
+        assert_eq!(prompt_opens("> [!prompt] Pause"), Some(12));
+        assert_eq!(prompt_opens(">[!PROMPT]Pause"), Some(10));
+        assert_eq!(prompt_opens("> Pause"), None);
+        // The key makes one, and unmakes it, the caret staying in its word.
+        let made = toggle_prompt("One.\n\nPause here.", 9);
+        assert_eq!(apply("One.\n\nPause here.", &made), "One.\n\n> [!prompt] Pause here.");
+        assert_eq!(made.select, (21, 21));
+        let back = toggle_prompt("One.\n\n> [!prompt] Pause here.", 21);
+        assert_eq!(apply("One.\n\n> [!prompt] Pause here.", &back), "One.\n\nPause here.");
+        assert_eq!(back.select, (9, 9));
+        assert_eq!(apply("> said", &toggle_prompt("> said", 3)), "> [!prompt] said");
+        // It is drawn as a prompt, its label greyed with its mark.
+        let runs = &paint("> [!prompt] Pause", None)[0].runs;
+        assert_eq!((runs[0].to, runs[0].look), (12, Look::Marker));
+        assert_eq!(runs[1].look, Look::Prompt);
     }
 
     #[test]

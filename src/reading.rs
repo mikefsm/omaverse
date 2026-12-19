@@ -8,10 +8,10 @@
 //! for having been scrolled past.
 //!
 //! The second is a plan: a list of passages in the order they are to be read,
-//! and a place in it. A sitting is some new passages and, before them, the
-//! passages of the two sittings before, so everything is read three times. The
-//! place moves when a sitting is finished and at no other time. A pace is only
-//! a target; a missed week leaves nothing overdue.
+//! and a place in it. A day's reading is the passages of the day before, read
+//! again, and then some new ones, so everything is read twice. The place moves
+//! when all of that has been read, and at no other time. A pace is only a
+//! target; a missed week leaves nothing overdue.
 //!
 //! Nothing here is a widget.
 
@@ -137,12 +137,33 @@ pub struct Plan {
     /// The passages of the next sitting that have been read through already.
     #[serde(default)]
     pub done: Vec<String>,
+    /// Every reading through of a passage, new or again, and its day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<Read>,
+}
+
+/// A passage read through, and the day it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Read {
+    pub date: String,
+    pub reading: String,
+}
+
+/// How many verses a passage has, as it is cited: `John 1:1-13` has thirteen.
+/// A passage of the plan never runs from one chapter into the next.
+pub fn verses_in(reading: &str) -> u32 {
+    let verses = reading.rsplit(':').next().unwrap_or("");
+    let mut ends = verses.split('-').map(|n| n.trim().parse::<u32>().ok());
+    match (ends.next().flatten(), ends.next().flatten()) {
+        (Some(from), Some(to)) if to >= from => to - from + 1,
+        _ => 1,
+    }
 }
 
 /// What there is to read in a sitting.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Today {
-    /// Read before, in the last two sittings, oldest first.
+    /// What was new the day before, to be read again.
     pub review: Vec<String>,
     pub new: Vec<String>,
 }
@@ -170,11 +191,10 @@ impl Plan {
         self.place >= self.readings.len()
     }
 
-    /// The sitting that is next: the passages of the last two sittings, then
-    /// the new ones. It does not depend on the day.
+    /// The reading that is next: what was new last time, to be read again,
+    /// and then the new passages. It does not depend on the day.
     pub fn today(&self) -> Today {
-        let recent = self.sittings.len().saturating_sub(2);
-        let review = self.sittings[recent..].iter().flat_map(|s| s.new.iter().cloned()).collect();
+        let review = self.sittings.last().map(|s| s.new.clone()).unwrap_or_default();
         let place = self.place.min(self.readings.len());
         let end = (place + self.per_day.max(1) as usize).min(self.readings.len());
         Today { review, new: self.readings[place..end].to_vec() }
@@ -192,11 +212,60 @@ impl Plan {
         self.sittings.push(Sitting { date: date.to_string(), new });
     }
 
-    /// A passage of the next sitting has been read through.
-    pub fn mark_read(&mut self, reading: &str) {
+    /// A passage of the next sitting has been read through, on this day.
+    pub fn mark_read(&mut self, reading: &str, date: &str) {
         if !self.done.iter().any(|r| r == reading) {
             self.done.push(reading.to_string());
         }
+        let read = Read { date: date.to_string(), reading: reading.to_string() };
+        if !self.log.contains(&read) {
+            self.log.push(read);
+        }
+    }
+
+    /// How many verses were read on each day. A day from before readings
+    /// were written down one by one is counted by what was new on it.
+    pub fn verses_by_day(&self) -> HashMap<String, u32> {
+        let mut days: HashMap<String, u32> = HashMap::new();
+        for read in &self.log {
+            *days.entry(read.date.clone()).or_default() += verses_in(&read.reading);
+        }
+        for sitting in &self.sittings {
+            if !self.log.iter().any(|read| read.date == sitting.date) {
+                *days.entry(sitting.date.clone()).or_default() += sitting.new.iter().map(|r| verses_in(r)).sum::<u32>();
+            }
+        }
+        days
+    }
+
+    /// The days on which a day's reading was finished, as counts of days.
+    fn days_done(&self) -> std::collections::BTreeSet<i64> {
+        self.sittings.iter().filter_map(|s| crate::sermons::read_day(&s.date)).collect()
+    }
+
+    /// How many days running the reading has been done, up to today; or up
+    /// to yesterday, while today's is still to do.
+    pub fn streak(&self, today: &str) -> u32 {
+        let done = self.days_done();
+        let Some(today) = crate::sermons::read_day(today) else { return 0 };
+        let mut day = if done.contains(&today) { today } else { today - 1 };
+        let mut run = 0;
+        while done.contains(&day) {
+            run += 1;
+            day -= 1;
+        }
+        run
+    }
+
+    /// The longest run of days there has been.
+    pub fn longest_streak(&self) -> u32 {
+        let (mut longest, mut run, mut before) = (0, 0, None);
+        for day in self.days_done() {
+            run = if before == Some(day - 1) { run + 1 } else { 1 };
+            longest = longest.max(run);
+            before = Some(day);
+        }
+        longest
     }
 
     /// Whether everything in the next sitting has been read through.
@@ -313,6 +382,7 @@ mod tests {
             place: 0,
             readings: (1..=readings).map(|n| format!("John {n}:1-9")).collect(),
             sittings: Vec::new(),
+            log: Vec::new(),
             done: Vec::new(),
         }
     }
@@ -351,16 +421,16 @@ mod tests {
     }
 
     #[test]
-    fn every_passage_is_read_three_times() {
+    fn every_passage_is_read_again_the_day_after() {
         let mut p = plan(10, 1);
         assert_eq!(p.today(), Today { review: vec![], new: r(&[0]) });
         p.finish("2026-12-18");
         assert_eq!(p.today(), Today { review: r(&[0]), new: r(&[1]) });
         p.finish("2026-12-19");
-        assert_eq!(p.today(), Today { review: r(&[0, 1]), new: r(&[2]) });
+        // The first passage has been read twice, and drops out.
+        assert_eq!(p.today(), Today { review: r(&[1]), new: r(&[2]) });
         p.finish("2026-12-20");
-        // The first passage has now been read three times, and drops out.
-        assert_eq!(p.today(), Today { review: r(&[1, 2]), new: r(&[3]) });
+        assert_eq!(p.today(), Today { review: r(&[2]), new: r(&[3]) });
     }
 
     #[test]
@@ -385,14 +455,36 @@ mod tests {
         let mut p = plan(5, 1);
         p.finish("2026-12-18");
         assert!(!p.all_read());
-        p.mark_read("John 1:1-9");
-        p.mark_read("John 1:1-9");
+        p.mark_read("John 1:1-9", "2026-12-19");
+        p.mark_read("John 1:1-9", "2026-12-19");
         assert_eq!(p.done.len(), 1);
         assert!(!p.all_read(), "the new one is still to read");
-        p.mark_read("John 2:1-9");
+        p.mark_read("John 2:1-9", "2026-12-19");
         assert!(p.all_read());
+        // Eighteen verses that day, the nine read again among them; and the
+        // day before, which was not written down, counted by what was new.
+        assert_eq!(p.verses_by_day().get("2026-12-19"), Some(&18));
+        assert_eq!(p.verses_by_day().get("2026-12-18"), Some(&9));
         p.finish("2026-12-19");
         assert!(p.done.is_empty() && !p.all_read());
+    }
+
+    #[test]
+    fn days_running_are_counted() {
+        let mut p = plan(10, 1);
+        assert_eq!(p.streak("2026-12-19"), 0);
+        for day in ["2026-12-10", "2026-12-11", "2026-12-12", "2026-12-17", "2026-12-18"] {
+            p.finish(day);
+        }
+        // Today's not yet done: the run stands as it did yesterday.
+        assert_eq!(p.streak("2026-12-19"), 2);
+        p.finish("2026-12-19");
+        assert_eq!(p.streak("2026-12-19"), 3);
+        // A day missed, and it is over.
+        assert_eq!(p.streak("2026-12-21"), 0);
+        assert_eq!(p.longest_streak(), 3);
+        assert_eq!(verses_in("John 1:14-26"), 13);
+        assert_eq!(verses_in("Jude 5"), 1);
     }
 
     #[test]

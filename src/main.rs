@@ -19,10 +19,13 @@ mod pdfout;
 mod reader;
 mod reading;
 mod reference;
+mod sermons;
 mod spell;
 mod state;
 mod stepper;
 mod wordgrid;
+mod wordout;
+mod quotes;
 mod writer;
 mod theme;
 

@@ -37,14 +37,23 @@ pub struct WindowState {
     /// The size of the type a sermon is written in, in points.
     #[serde(default)]
     pub write_size: Option<f64>,
+    /// How wide a sermon's column is: narrow, wide or extra.
+    #[serde(default)]
+    pub write_width: Option<String>,
     /// Whether something is shown beside a sermon, and what.
     #[serde(default)]
     pub beside_open: Option<bool>,
     #[serde(default)]
     pub beside_choice: Option<String>,
+    /// How large what is beside a sermon is set, in points.
+    #[serde(default)]
+    pub beside_size: Option<f64>,
     /// Whether the program is kept light, whatever the desktop's theme.
     #[serde(default)]
     pub light: Option<bool>,
+    /// The headings of the Library that are closed.
+    #[serde(default)]
+    pub library_closed: Vec<String>,
 }
 
 /// Cap on remembered recent files.

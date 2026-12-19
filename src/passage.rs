@@ -44,6 +44,12 @@ pub struct Passage {
     /// How many words the sermon is meant to run to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_goal: Option<u32>,
+    /// The Scripture read in the service besides the passage preached: one
+    /// reading from each Testament, each kept as its reference alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ot_reading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nt_reading: Option<String>,
 }
 
 /// One preaching of a sermon: when, and where.
@@ -105,7 +111,14 @@ pub fn thousands(n: usize) -> String {
 pub fn progress(words: usize, goal: Option<u32>) -> (String, Option<f64>) {
     match goal {
         Some(goal) => (
-            format!("{} of {} words", thousands(words), thousands(goal as usize)),
+            // The share is not stopped at the whole: past the length set, it
+            // says by how much.
+            format!(
+                "{} of {} words · {}%",
+                thousands(words),
+                thousands(goal as usize),
+                (words as f64 * 100.0 / (goal.max(1)) as f64).round() as u64
+            ),
             Some((words as f64 / goal as f64).min(1.0)),
         ),
         None => (format!("{} {}", thousands(words), if words == 1 { "word" } else { "words" }), None),
@@ -135,6 +148,8 @@ impl Passage {
             tags: Vec::new(),
             preached: Vec::new(),
             word_goal: None,
+            ot_reading: None,
+            nt_reading: None,
         }
     }
 
@@ -170,6 +185,13 @@ impl Passage {
         self.preached = preached;
     }
 
+    /// Set the readings, a blank being no reading.
+    pub fn set_readings(&mut self, old: &str, new: &str) {
+        let tidy = |typed: &str| Some(typed.trim().to_string()).filter(|s| !s.is_empty());
+        self.ot_reading = tidy(old);
+        self.nt_reading = tidy(new);
+    }
+
     /// The sermon's details in a line, for a tooltip or a search result.
     /// Empty when nothing has been recorded.
     pub fn details(&self) -> String {
@@ -187,6 +209,10 @@ impl Passage {
                 })
                 .collect();
             parts.push(format!("Preached {}", times.join(", ")));
+        }
+        let readings: Vec<&str> = [&self.ot_reading, &self.nt_reading].into_iter().flatten().map(|r| r.as_str()).collect();
+        if !readings.is_empty() {
+            parts.push(format!("Readings: {}", readings.join("; ")));
         }
         if !self.tags.is_empty() {
             parts.push(format!("Tags: {}", self.tags.join(", ")));
@@ -278,8 +304,9 @@ mod tests {
         assert_eq!(read_goal(""), None);
         assert_eq!(read_goal("0"), None);
         assert_eq!(read_goal("about"), None);
-        assert_eq!(progress(1240, Some(3000)), ("1,240 of 3,000 words".to_string(), Some(1240.0 / 3000.0)));
+        assert_eq!(progress(1240, Some(3000)), ("1,240 of 3,000 words · 41%".to_string(), Some(1240.0 / 3000.0)));
         assert_eq!(progress(3200, Some(3000)).1, Some(1.0));
+        assert_eq!(progress(3200, Some(3000)).0, "3,200 of 3,000 words · 107%");
         assert_eq!(progress(1, None), ("1 word".to_string(), None));
         assert_eq!(thousands(1234567), "1,234,567");
         let mut p = Passage::new("Genesis 1:1-5", None);

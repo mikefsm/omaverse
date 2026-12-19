@@ -74,7 +74,7 @@ struct Inner {
     progress_label: gtk::Label,
     sitting: gtk::ListBox,
     note: gtk::Label,
-    finish: gtk::Button,
+    sitting_title: gtk::Label,
     undo: gtk::Button,
     now_per_day: gtk::SpinButton,
     now_week: gtk::DropDown,
@@ -175,8 +175,8 @@ impl Planner {
         schedule.append(&heading("The schedule — one passage to a line, yours to edit"));
         schedule.append(&list_scroll);
         schedule.append(&heading("Pace"));
-        schedule.append(&row("New passages in a sitting", per_day.upcast_ref()));
-        schedule.append(&row("Sittings", week_dd.upcast_ref()));
+        schedule.append(&row("New passages a day", per_day.upcast_ref()));
+        schedule.append(&row("How often", week_dd.upcast_ref()));
         schedule.append(&summary);
         schedule.append(&problem);
         schedule.append(&ends);
@@ -223,14 +223,9 @@ impl Planner {
         note.set_wrap(true);
         note.set_xalign(0.0);
         note.add_css_class("dim-label");
-        let finish = gtk::Button::with_label("Finish this sitting");
-        finish.add_css_class("suggested-action");
-        finish.add_css_class("pill");
-        let undo = gtk::Button::with_label("Take back the last sitting");
-        undo.add_css_class("pill");
+        let undo = gtk::Button::with_label("Take back the last day's reading");
         let done = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         done.set_margin_top(6);
-        done.append(&finish);
         done.append(&undo);
 
         let now_per_day = gtk::SpinButton::with_range(1.0, 12.0, 1.0);
@@ -250,13 +245,14 @@ impl Planner {
         now.append(&title);
         now.append(&progress);
         now.append(&progress_label);
-        now.append(&heading("The next sitting"));
+        let sitting_title = heading("Today");
+        now.append(&sitting_title);
         now.append(&sitting);
         now.append(&note);
         now.append(&done);
         now.append(&heading("Pace"));
-        now.append(&row("New passages in a sitting", now_per_day.upcast_ref()));
-        now.append(&row("Sittings", now_week.upcast_ref()));
+        now.append(&row("New passages a day", now_per_day.upcast_ref()));
+        now.append(&row("How often", now_week.upcast_ref()));
         now.append(&heading("The plan"));
         now.append(&row("Move my place to", move_to.upcast_ref()));
         now.append(&changes);
@@ -299,7 +295,7 @@ impl Planner {
             progress_label,
             sitting,
             note,
-            finish: finish.clone(),
+            sitting_title: sitting_title.clone(),
             undo: undo.clone(),
             now_per_day: now_per_day.clone(),
             now_week: now_week.clone(),
@@ -396,16 +392,6 @@ impl Planner {
         }
         {
             let me = inner.clone();
-            finish.connect_clicked(move |_| {
-                if let Some(plan) = me.plan.borrow_mut().as_mut() {
-                    plan.finish(&today());
-                }
-                me.keep();
-                me.show();
-            });
-        }
-        {
-            let me = inner.clone();
             undo.connect_clicked(move |_| {
                 if let Some(plan) = me.plan.borrow_mut().as_mut() {
                     plan.undo();
@@ -490,7 +476,12 @@ impl Planner {
     /// A passage of the sitting has been read through.
     pub fn mark_read(&self, reading: &str) {
         if let Some(plan) = self.inner.plan.borrow_mut().as_mut() {
-            plan.mark_read(reading);
+            plan.mark_read(reading, &today());
+            // Yesterday's read again and today's read: the day is done, and
+            // the place moves on without being told to.
+            if plan.all_read() {
+                plan.finish(&today());
+            }
         }
         self.inner.keep();
     }
@@ -509,6 +500,16 @@ impl Planner {
             if of == 0 { 0.0 } else { at as f64 / of as f64 },
             next,
         ))
+    }
+
+    /// What has been read and when, for the home page: the verses of each
+    /// day, how many days running the reading has been done, the longest
+    /// such run, and whether today's is done.
+    pub fn record(&self) -> Option<(std::collections::HashMap<String, u32>, u32, u32, bool)> {
+        let plan = self.inner.plan.borrow();
+        let plan = plan.as_ref()?;
+        let today = today();
+        Some((plan.verses_by_day(), plan.streak(&today), plan.longest_streak(), plan.read_on(&today)))
     }
 
     /// The text that was wanted has been fetched.
@@ -569,10 +570,18 @@ impl Inner {
             self.sitting.remove(&row);
         }
         let sitting = plan.today();
+        // With today's reading done, what is listed is tomorrow's.
+        let ahead = plan.read_on(&today()) && !plan.finished();
+        self.sitting_title.set_text(if ahead { "Tomorrow" } else { "Today" });
         let again = sitting.review.iter().map(|r| (r, true));
         for (reading, review) in again.chain(sitting.new.iter().map(|r| (r, false))) {
             let row = adw::ActionRow::builder().title(reading.as_str()).activatable(true).build();
-            row.set_subtitle(if review { "Read again" } else { "New" });
+            row.set_subtitle(match (review, ahead) {
+                (true, false) => "Yesterday's passage — read it again",
+                (false, false) => "Today's passage",
+                (true, true) => "Today's passage — to be read again tomorrow",
+                (false, true) => "Tomorrow's passage",
+            });
             if plan.done.contains(reading) {
                 row.add_prefix(&gtk::Image::from_icon_name("object-select-symbolic"));
             }
@@ -587,14 +596,12 @@ impl Inner {
             self.sitting.append(&row);
         }
         self.sitting.set_visible(!sitting.review.is_empty() || !sitting.new.is_empty());
-        self.finish.set_sensitive(!sitting.new.is_empty());
-        let all_read = plan.all_read();
         self.undo.set_sensitive(!plan.sittings.is_empty());
         self.note.set_text(&match (plan.finished(), plan.read_on(&today())) {
             (true, _) => "Every passage of the plan has been read. What is listed is the last of the reviewing.".to_string(),
-            (false, _) if all_read => "Everything here has been read. Finish the sitting to move on.".to_string(),
-            (false, true) => "A sitting was finished today. This is the one after it, whenever you come to it.".to_string(),
-            (false, false) => "Reviews come first. Nothing is ever overdue: this is simply what comes next.".to_string(),
+            (false, true) => "Today's reading is done. This is tomorrow's, if you want to read ahead.".to_string(),
+            (false, false) if sitting.review.is_empty() => "Read today's passage. Tomorrow begins with reading it again.".to_string(),
+            (false, false) => "First read yesterday's passage again, then read today's. The day is done when both are read.".to_string(),
         });
     }
 
@@ -814,6 +821,7 @@ impl Inner {
                 readings,
                 sittings: Vec::new(),
                 done: Vec::new(),
+                log: Vec::new(),
             });
             self.start_at.set_text("");
         }

@@ -147,7 +147,7 @@ impl Reader {
         larger.set_tooltip_text(Some("Larger text"));
 
         let to_plan = gtk::Button::with_label("‹ Plan");
-        to_plan.set_tooltip_text(Some("Back to the sitting"));
+        to_plan.set_tooltip_text(Some("Back to today's reading"));
         to_plan.set_visible(false);
         let read_it = gtk::Button::with_label("Reading done");
         read_it.set_tooltip_text(Some("Mark this passage as read and go back to the plan"));

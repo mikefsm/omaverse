@@ -698,6 +698,469 @@ impl Diagram {
         }
     }
 
+    // ---- cleaning up --------------------------------------------------------
+
+    /// Tidy the drawing without changing what it says: lines that were meant
+    /// level or upright are made so, a line carrying words is made as long as
+    /// its words want and they are spaced evenly along it, and the empty
+    /// bands between one clause and the next are closed to a common gap.
+    /// Nothing is detached and nothing changes places. `sizes` is how wide
+    /// and tall each label is drawn, by its id.
+    pub fn clean_up(&mut self, sizes: &std::collections::HashMap<String, (f64, f64)>) {
+        self.reconcile();
+        // What was left touching without being held is held now, so that it
+        // is moved with what it touches and not taken for something in the way.
+        let loose: Vec<String> = self.lines.iter().filter(|l| l.joint.is_none()).map(|l| l.id.clone()).collect();
+        for id in loose {
+            self.settle_line(&id, TOUCHING);
+        }
+        let loose: Vec<String> = self.labels.iter().filter(|l| l.rest.is_none()).map(|l| l.id.clone()).collect();
+        for id in loose {
+            self.settle_label(&id, TOUCHING);
+        }
+        self.straighten();
+        self.reconcile();
+        // What a line holds is set in order before the line is: a host comes
+        // before its children in the settled order, so that order backwards.
+        for id in self.settled_order().into_iter().rev() {
+            if self.space_along(&id, sizes) {
+                self.reconcile();
+            }
+        }
+        self.part(sizes);
+        self.close_bands(sizes);
+        self.reconcile();
+    }
+
+    /// The line a line is held by, and that one's, and so on up: itself first.
+    fn chain(&self, id: &str) -> Vec<String> {
+        let mut chain = vec![id.to_string()];
+        let mut at = id.to_string();
+        while let Some(host) = self.line(&at).and_then(|l| l.joint.as_ref()).map(|j| j.host.clone()) {
+            if chain.contains(&host) || self.line(&host).is_none() {
+                break;
+            }
+            chain.push(host.clone());
+            at = host;
+        }
+        chain
+    }
+
+    /// Everything drawn, as what could run into something else: each line,
+    /// a little short of its ends, where it may fairly touch another; and
+    /// each word, as the box it is written in. With each, the line it
+    /// belongs to -- a word belonging to the line it rests on.
+    fn drawn(&self, sizes: &std::collections::HashMap<String, (f64, f64)>) -> Vec<(Drawn, Option<String>, String)> {
+        let mut all = Vec::new();
+        for line in &self.lines {
+            let (dx, dy) = (line.x2 - line.x1, line.y2 - line.y1);
+            let len = dx.hypot(dy);
+            if len < 1.0 {
+                continue;
+            }
+            let off = SHY.min(len / 3.0) / len;
+            all.push((
+                Drawn::Stroke(line.x1 + dx * off, line.y1 + dy * off, line.x2 - dx * off, line.y2 - dy * off),
+                Some(line.id.clone()),
+                line.id.clone(),
+            ));
+        }
+        for label in &self.labels {
+            let (left, top, right, bottom) = self.label_box(label, sizes);
+            // Its foot is on its line, and is let touch what hangs from it.
+            let bottom = (bottom - 4.0).max(top + 1.0);
+            let host = label.rest.as_ref().map(|r| r.host.clone()).filter(|h| self.line(h).is_some());
+            all.push((Drawn::Word(left, top, right, bottom), host, label.id.clone()));
+        }
+        all
+    }
+
+    /// The room there must be between two lines. Two held to the same line
+    /// at the same place are meant to meet there, and need only not lie
+    /// along one another; any other two are to stand clear.
+    fn clear_between(&self, a: &Option<String>, b: &Option<String>) -> f64 {
+        let held = |id: &Option<String>| {
+            let line = self.line(id.as_deref()?)?;
+            let joint = line.joint.as_ref()?;
+            Some((joint.host.clone(), point_at(self.line(&joint.host)?, joint.t)))
+        };
+        match (held(a), held(b)) {
+            (Some((ha, pa)), Some((hb, pb))) if ha == hb && (pa.0 - pb.0).hypot(pa.1 - pb.1) < AT_END => 0.9,
+            _ => LINE_CLEAR,
+        }
+    }
+
+    /// The first two things that are drawn over one another and that can be
+    /// parted: the lines they belong to, neither of which holds the other.
+    fn clash(&self, sizes: &std::collections::HashMap<String, (f64, f64)>) -> Option<(Option<String>, Option<String>, String, String)> {
+        let all = self.drawn(sizes);
+        for (n, (a, of_a, name_a)) in all.iter().enumerate() {
+            for (b, of_b, name_b) in &all[n + 1..] {
+                if !a.over(b, self.clear_between(of_a, of_b)) {
+                    continue;
+                }
+                match (of_a, of_b) {
+                    (Some(x), Some(y)) => {
+                        // A line and what it holds meet where they are held,
+                        // and a word is on its own line: neither is a clash,
+                        // and neither could be parted by moving one along.
+                        if x == y || self.chain(x).contains(y) || self.chain(y).contains(x) {
+                            continue;
+                        }
+                    }
+                    (None, None) if matches!((a, b), (Drawn::Stroke(..), Drawn::Stroke(..))) => continue,
+                    _ => {}
+                }
+                return Some((of_a.clone(), of_b.clone(), name_a.clone(), name_b.clone()));
+            }
+        }
+        None
+    }
+
+    /// How many things are still drawn over one another.
+    #[cfg(test)]
+    fn clashes(&self, sizes: &std::collections::HashMap<String, (f64, f64)>) -> usize {
+        let all = self.drawn(sizes);
+        let mut count = 0;
+        for (n, (a, of_a, _)) in all.iter().enumerate() {
+            for (b, of_b, _) in &all[n + 1..] {
+                let kin = match (of_a, of_b) {
+                    (Some(x), Some(y)) => x == y || self.chain(x).contains(y) || self.chain(y).contains(x),
+                    _ => false,
+                };
+                if !kin && a.over(b, self.clear_between(of_a, of_b)) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Move apart whatever is drawn over something else, until nothing is.
+    /// Two things that clash hang, somewhere above them, from the same line
+    /// at two places: room is let into that line between the two, a little
+    /// at a time, and everything further along it moves with the room. Two
+    /// that hang from nothing in common are parted by moving the lower down.
+    fn part(&mut self, sizes: &std::collections::HashMap<String, (f64, f64)>) {
+        for _ in 0..PARTINGS {
+            let Some((of_a, of_b, name_a, name_b)) = self.clash(sizes) else { return };
+            let (chain_a, chain_b) = (
+                of_a.as_deref().map(|id| self.chain(id)).unwrap_or_default(),
+                of_b.as_deref().map(|id| self.chain(id)).unwrap_or_default(),
+            );
+            let shared = chain_a.iter().find(|id| chain_b.contains(id)).cloned();
+            match shared {
+                Some(host) => {
+                    let under = |chain: &[String]| chain[chain.iter().position(|id| *id == host).unwrap_or(0).saturating_sub(1)].clone();
+                    let (a, b) = (under(&chain_a), under(&chain_b));
+                    self.let_room_in(&host, &a, &b);
+                }
+                None => {
+                    // The lower of the two, by where its top is, goes down.
+                    let top = |d: &Diagram, chain: &[String], name: &str| -> f64 {
+                        match chain.last() {
+                            Some(root) => {
+                                let mut ids = d.descendants(root);
+                                ids.push(root.clone());
+                                ids.iter().filter_map(|id| d.line(id)).map(|l| l.y1.min(l.y2)).fold(f64::INFINITY, f64::min)
+                            }
+                            None => d.label(name).map_or(0.0, |l| l.y),
+                        }
+                    };
+                    let (ta, tb) = (top(self, &chain_a, &name_a), top(self, &chain_b, &name_b));
+                    // A word on no line gives way to anything on one.
+                    let second = match (chain_a.is_empty(), chain_b.is_empty()) {
+                        (true, false) => false,
+                        (false, true) => true,
+                        _ => tb >= ta,
+                    };
+                    let (chain, name) = if second { (&chain_b, &name_b) } else { (&chain_a, &name_a) };
+                    match chain.last() {
+                        Some(root) => self.shift_line(&root.clone(), 0.0, ROOM),
+                        None => {
+                            if let Some(label) = self.label_mut(name) {
+                                label.y += ROOM;
+                            }
+                        }
+                    }
+                }
+            }
+            self.reconcile();
+        }
+    }
+
+    /// Lengthen `host` between the places where `a` and `b` are held to it,
+    /// so that the further of the two, and all that is further still, moves
+    /// along. Held at the same place, the slighter of the two stays.
+    fn let_room_in(&mut self, host: &str, a: &str, b: &str) {
+        let Some(line) = self.line(host).cloned() else { return };
+        let len = (line.x2 - line.x1).hypot(line.y2 - line.y1);
+        if len == 0.0 {
+            return;
+        }
+        let at = |d: &Diagram, id: &str| d.line(id).and_then(|l| l.joint.as_ref()).map_or(0.0, |j| j.t * len);
+        let (pa, pb) = (at(self, a), at(self, b));
+        let weight = |d: &Diagram, id: &str| {
+            let under = d.descendants(id);
+            under.len() + d.labels.iter().filter(|l| l.rest.as_ref().is_some_and(|r| r.host == id || under.contains(&r.host))).count()
+        };
+        let b_goes = if (pa - pb).abs() < AT_END { weight(self, b) >= weight(self, a) } else { pb > pa };
+        let (stays, goes) = if b_goes { (a, b) } else { (b, a) };
+        let split = (at(self, stays) + at(self, goes)) / 2.0;
+        let (stays, goes) = (stays.to_string(), goes.to_string());
+        let longer = len + ROOM;
+        let moved = |d: f64, is_it: bool| (if is_it || d > split + 0.001 { d + ROOM } else { d }) / longer;
+        for other in &mut self.lines {
+            let is_it = other.id == goes;
+            // The one that stays, stays, however little before the other it is.
+            let d = if other.id == stays { f64::NEG_INFINITY } else { 0.0 };
+            if let Some(joint) = other.joint.as_mut().filter(|j| j.host == host) {
+                joint.t = if d.is_infinite() { joint.t * len / longer } else { moved(joint.t * len, is_it) };
+            }
+        }
+        for label in &mut self.labels {
+            if let Some(rest) = label.rest.as_mut().filter(|r| r.host == host) {
+                rest.t = moved(rest.t * len, false);
+            }
+        }
+        if let Some(own) = self.line_mut(host) {
+            if let Some(joint) = own.joint.as_mut() {
+                joint.s = moved(joint.s * len, false);
+            }
+            let (ux, uy) = ((own.x2 - own.x1) / len, (own.y2 - own.y1) / len);
+            own.x2 = own.x1 + ux * longer;
+            own.y2 = own.y1 + uy * longer;
+        }
+    }
+
+    /// Make level what is nearly level, and upright what is nearly upright,
+    /// each turned about the point it is held by.
+    fn straighten(&mut self) {
+        for line in &mut self.lines {
+            let (dx, dy) = (line.x2 - line.x1, line.y2 - line.y1);
+            let len = dx.hypot(dy);
+            if len == 0.0 {
+                continue;
+            }
+            let level = dy.abs() <= len * NEARLY && dy != 0.0;
+            let upright = dx.abs() <= len * NEARLY && dx != 0.0;
+            if !level && !upright {
+                continue;
+            }
+            let s = line.joint.as_ref().map_or(0.0, |j| j.s);
+            let (px, py) = (line.x1 + dx * s, line.y1 + dy * s);
+            if level {
+                let run = len * dx.signum();
+                (line.x1, line.y1, line.x2, line.y2) = (px - run * s, py, px + run * (1.0 - s), py);
+            } else {
+                let run = len * dy.signum();
+                (line.x1, line.y1, line.x2, line.y2) = (px, py - run * s, px, py + run * (1.0 - s));
+            }
+        }
+    }
+
+    /// Space the words on one line evenly, with room between them for the
+    /// strokes that stand there, and make the line the length that comes to.
+    /// What hangs from under a word stays under the same part of it. Says
+    /// whether anything was moved.
+    fn space_along(&mut self, id: &str, sizes: &std::collections::HashMap<String, (f64, f64)>) -> bool {
+        let Some(line) = self.line(id).cloned() else { return false };
+        let len = (line.x2 - line.x1).hypot(line.y2 - line.y1);
+        if len == 0.0 {
+            return false;
+        }
+        let angle = (line.y2 - line.y1).atan2(line.x2 - line.x1);
+        // A word on a steep line is written upright, and so takes of the
+        // line only its height.
+        let lean = angle.abs().min(std::f64::consts::PI - angle.abs());
+        let mut words: Vec<(f64, f64, String)> = self
+            .labels
+            .iter()
+            .filter_map(|l| {
+                let rest = l.rest.as_ref().filter(|r| r.host == id)?;
+                let (w, h) = sizes.get(&l.id).copied().unwrap_or((40.0, 18.0));
+                Some((rest.t * len, if lean > UPRIGHT_ABOVE { h } else { w }, l.id.clone()))
+            })
+            .collect();
+        if words.is_empty() {
+            return false;
+        }
+        words.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Everything else that touches the line: what it holds, and the
+        // point it is itself held by.
+        let mut points: Vec<f64> = self
+            .lines
+            .iter()
+            .filter_map(|l| l.joint.as_ref().filter(|j| j.host == id).map(|j| j.t * len))
+            .collect();
+        if let Some(joint) = &line.joint {
+            points.push(joint.s * len);
+        }
+
+        // Where each stretch of the line goes: pairs of where a point was
+        // and where it is to be. A word keeps its width; the room between
+        // two words is a gap, and a gap more for each stroke standing in it.
+        let mut map: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+        let (mut was, mut to) = (0.0_f64, 0.0_f64);
+        let between = |from: f64, until: f64| points.iter().filter(|p| **p > from + AT_END && **p < until - AT_END).count();
+        // Each word's own place is kept by name: two that were written one
+        // over the other are in the same place on the old line, and are not
+        // to be on the new.
+        let mut middles: Vec<(String, f64)> = Vec::new();
+        for (n, (middle, wide, name)) in words.iter().enumerate() {
+            let starts = (middle - wide / 2.0).max(was);
+            let ends = (middle + wide / 2.0).max(starts);
+            let standing = between(was, starts) as f64;
+            to += if n == 0 { WORD_PAD + standing * WORD_GAP } else { WORD_GAP * (1.0 + standing) };
+            map.push((starts, to));
+            middles.push((name.clone(), to + wide / 2.0));
+            to += wide;
+            map.push((ends, to));
+            was = ends;
+        }
+        let after = between(was, len + 2.0 * AT_END) as f64;
+        to += WORD_PAD + after * WORD_GAP;
+        let new_len = to;
+        map.push((len.max(was), new_len));
+
+        let place = |d: f64| -> f64 {
+            if d <= AT_END {
+                return 0.0;
+            }
+            if d >= len - AT_END {
+                return 1.0;
+            }
+            let at = map.windows(2).find(|w| d <= w[1].0).map_or(new_len, |w| {
+                let span = w[1].0 - w[0].0;
+                if span <= 0.0 { w[1].1 } else { w[0].1 + (d - w[0].0) / span * (w[1].1 - w[0].1) }
+            });
+            (at / new_len).clamp(0.0, 1.0)
+        };
+
+        let mut moved = (new_len - len).abs() > 0.01;
+        for label in &mut self.labels {
+            let Some(at) = middles.iter().find(|(name, _)| *name == label.id).map(|(_, at)| *at) else { continue };
+            if let Some(rest) = label.rest.as_mut() {
+                let t = at / new_len;
+                moved |= (t - rest.t).abs() > 1e-6;
+                rest.t = t;
+            }
+        }
+        for other in &mut self.lines {
+            if let Some(joint) = other.joint.as_mut().filter(|j| j.host == id) {
+                joint.t = place(joint.t * len);
+            }
+        }
+        if let Some(own) = self.line_mut(id) {
+            if let Some(joint) = own.joint.as_mut() {
+                joint.s = place(joint.s * len);
+            }
+            let (ux, uy) = ((own.x2 - own.x1) / len, (own.y2 - own.y1) / len);
+            own.x2 = own.x1 + ux * new_len;
+            own.y2 = own.y1 + uy * new_len;
+        }
+        moved
+    }
+
+    /// The box a label is drawn in: left, top, right, bottom.
+    fn label_box(&self, label: &Label, sizes: &std::collections::HashMap<String, (f64, f64)>) -> (f64, f64, f64, f64) {
+        let (w, h) = sizes.get(&label.id).copied().unwrap_or((40.0, 18.0));
+        let (x, y, angle) = self.anchor_of(label);
+        let (sin, cos) = (angle.sin().abs(), angle.cos().abs());
+        let across = w / 2.0 * cos + h * sin;
+        (x - across, y - h * cos - w / 2.0 * sin, x + across, y + w / 2.0 * sin + 2.0)
+    }
+
+    /// Close up the empty bands that run right across the drawing, so that
+    /// one clause follows another at a common distance. Only the uprights
+    /// that cross such a band are shortened; everything else moves whole.
+    fn close_bands(&mut self, sizes: &std::collections::HashMap<String, (f64, f64)>) {
+        let upright = |l: &Line| (l.x2 - l.x1).abs() < 0.5;
+        let mut taken: Vec<(f64, f64)> = self
+            .lines
+            .iter()
+            .filter(|l| !upright(l))
+            .map(|l| (l.y1.min(l.y2), l.y1.max(l.y2)))
+            .chain(self.labels.iter().map(|l| {
+                let (_, top, _, bottom) = self.label_box(l, sizes);
+                (top, bottom)
+            }))
+            .collect();
+        taken.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The bands with nothing in them, and how much each is to lose.
+        let mut bands: Vec<(f64, f64)> = Vec::new();
+        let mut floor = f64::NEG_INFINITY;
+        for (top, bottom) in taken {
+            if floor.is_finite() && top - floor > BAND {
+                bands.push((floor, top));
+            }
+            floor = floor.max(bottom);
+        }
+        if bands.is_empty() {
+            return;
+        }
+        let moved = |y: f64| -> f64 {
+            let mut lost = 0.0;
+            for (top, bottom) in &bands {
+                let tall = bottom - top;
+                if y >= *bottom {
+                    lost += tall - BAND;
+                } else if y > *top {
+                    lost += (y - top) * (1.0 - BAND / tall);
+                }
+            }
+            y - lost
+        };
+
+        // Where everything touches, before anything moves.
+        let held: Vec<(String, f64, f64)> = self
+            .lines
+            .iter()
+            .filter_map(|l| {
+                let joint = l.joint.as_ref()?;
+                let (x, y) = point_at(self.line(&joint.host)?, joint.t);
+                Some((l.id.clone(), x, y))
+            })
+            .collect();
+        let resting: Vec<(String, f64, f64)> = self
+            .labels
+            .iter()
+            .filter(|l| l.rest.is_some())
+            .map(|l| {
+                let (x, y, _) = self.anchor_of(l);
+                (l.id.clone(), x, y)
+            })
+            .collect();
+
+        for line in &mut self.lines {
+            line.y1 = moved(line.y1);
+            line.y2 = moved(line.y2);
+        }
+        for label in &mut self.labels {
+            label.y = moved(label.y);
+        }
+        for (id, x, y) in held {
+            let y = moved(y);
+            let Some(line) = self.line(&id) else { continue };
+            let Some(host) = line.joint.as_ref().and_then(|j| self.line(&j.host)) else { continue };
+            let (t, s) = (nearest_param(host, x, y).0, nearest_param(line, x, y).0);
+            if let Some(joint) = self.line_mut(&id).and_then(|l| l.joint.as_mut()) {
+                (joint.t, joint.s) = (t, s);
+            }
+        }
+        for (id, x, y) in resting {
+            let y = moved(y);
+            let Some(host) = self.label(&id).and_then(|l| l.rest.as_ref()).and_then(|r| self.line(&r.host)) else {
+                continue;
+            };
+            let t = nearest_param(host, x, y).0;
+            if let Some(rest) = self.label_mut(&id).and_then(|l| l.rest.as_mut()) {
+                rest.t = t;
+            }
+        }
+    }
+
     /// The dots where things are held together.
     pub fn joints(&self) -> Vec<(f64, f64)> {
         self.lines
@@ -796,6 +1259,72 @@ pub enum End {
 /// Beyond this angle a word is written upright rather than along its line:
 /// nothing is read sideways, so a word on the subject divider stays level.
 const UPRIGHT_ABOVE: f64 = 1.22; // ~70 degrees
+
+/// How tall a word is written, in the diagram's own units. It is a measure
+/// of the drawing and not of the screen: were it left to the screen, the
+/// same diagram would have larger words on one machine than on another, and
+/// words that had room where it was drawn would crowd where it was opened.
+pub const WORD_SIZE: f64 = 15.0;
+
+/// How near two things left loose must be to be counted as touching, and so
+/// held together when the drawing is cleaned up.
+const TOUCHING: f64 = 4.0;
+/// How far short of its ends a line is taken to be, when asking whether it
+/// runs into another: lines may fairly meet at their ends.
+const SHY: f64 = 2.5;
+/// How much room is let in at a time between two things that clash.
+const ROOM: f64 = 4.0;
+/// How many times room may be let in before the drawing is left as it is.
+const PARTINGS: usize = 4000;
+
+/// Something drawn, as what could run into something else.
+enum Drawn {
+    /// A line, end to end.
+    Stroke(f64, f64, f64, f64),
+    /// A word's box: left, top, right, bottom.
+    Word(f64, f64, f64, f64),
+}
+
+impl Drawn {
+    /// Is this drawn over that?
+    /// `clear` is the room two lines must have between them; words keep
+    /// room of their own.
+    fn over(&self, other: &Drawn, clear: f64) -> bool {
+        match (self, other) {
+            (Drawn::Stroke(a, b, c, d), Drawn::Stroke(e, f, g, h)) => closest_params((*a, *b, *c, *d), (*e, *f, *g, *h)).2 < clear,
+            (Drawn::Word(l, t, r, b), Drawn::Word(l2, t2, r2, b2)) => {
+                l - WORD_CLEAR < *r2 && l2 - WORD_CLEAR < *r && t - 2.0 < *b2 && t2 - 2.0 < *b
+            }
+            (Drawn::Stroke(x1, y1, x2, y2), Drawn::Word(l, t, r, b)) | (Drawn::Word(l, t, r, b), Drawn::Stroke(x1, y1, x2, y2)) => {
+                let (l, t, r, b) = (&(l - 2.0), &(t - 1.0), &(r + 2.0), b);
+                let inside = |x: f64, y: f64| x > *l && x < *r && y > *t && y < *b;
+                inside(*x1, *y1)
+                    || inside(*x2, *y2)
+                    || [(*l, *t, *r, *t), (*r, *t, *r, *b), (*r, *b, *l, *b), (*l, *b, *l, *t)]
+                        .into_iter()
+                        .any(|edge| closest_params((*x1, *y1, *x2, *y2), edge).2 < 0.01)
+            }
+        }
+    }
+}
+
+/// The least room between two lines that are not meant to meet.
+const LINE_CLEAR: f64 = 8.0;
+/// The least room between one word and the next beside it.
+const WORD_CLEAR: f64 = 4.0;
+
+/// How far off true a line may be and still have been meant level or
+/// upright: about six degrees, as the sine of it.
+const NEARLY: f64 = 0.105;
+/// The room between two words on a line, and again for each stroke standing
+/// between them.
+const WORD_GAP: f64 = 18.0;
+/// The room at either end of a line, before its first word and after its last.
+const WORD_PAD: f64 = 10.0;
+/// How near the end of a line a thing must be to be counted as at the end.
+const AT_END: f64 = 3.0;
+/// The most empty room left between one part of a drawing and the next below.
+const BAND: f64 = 30.0;
 
 /// Where an end goes when it may only move one way from where it stood:
 /// across if the pointer has gone further across, otherwise up or down. The
@@ -1388,4 +1917,111 @@ mod tests {
         assert_eq!(d.placed(), (0, 3), "and is back to be placed when taken off");
     }
 
+
+    #[test]
+    fn cleaning_up_spaces_words_and_keeps_what_is_held() {
+        let mut d = Diagram::new("Test");
+        let base = d.add_line(Preset::Base, 200.0, 100.0);
+        // Not quite level, and far longer than its words want.
+        {
+            let l = d.line_mut(&base).unwrap();
+            (l.x1, l.y1, l.x2, l.y2) = (100.0, 100.0, 700.0, 104.0);
+        }
+        let a = d.add_free_label("one", 0.0, 0.0);
+        let b = d.add_free_label("two", 0.0, 0.0);
+        d.set_rest(&a, &base, 0.10);
+        d.set_rest(&b, &base, 0.30);
+        let divider = d.add_line(Preset::Divider, 170.0, 100.0);
+        d.line_mut(&divider).unwrap().joint = Some(Joint { host: base.clone(), t: 0.2, s: 0.6 });
+        let sizes = [(a.clone(), (40.0, 18.0)), (b.clone(), (60.0, 18.0))].into_iter().collect();
+        d.clean_up(&sizes);
+
+        let line = d.line(&base).unwrap().clone();
+        assert_eq!(line.y1, line.y2, "made level");
+        let len = line.x2 - line.x1;
+        // pad, a word, a gap either side of the divider, a word, pad.
+        assert!((len - (10.0 + 40.0 + 36.0 + 60.0 + 10.0)).abs() < 0.01, "{len}");
+        let (ax, _, _) = d.anchor_of(d.label(&a).unwrap());
+        let (bx, _, _) = d.anchor_of(d.label(&b).unwrap());
+        assert!((ax - (line.x1 + 30.0)).abs() < 0.01 && (bx - (line.x1 + 116.0)).abs() < 0.01, "{ax} {bx}");
+        // The divider is still held, and stands between the two words.
+        let held = d.line(&divider).unwrap();
+        assert_eq!(held.joint.as_ref().unwrap().host, base);
+        assert!(held.x1 > ax + 20.0 && held.x1 < bx - 30.0, "{}", held.x1);
+        // Done twice, it changes nothing more.
+        let once = d.clone();
+        d.clean_up(&sizes);
+        for (x, y) in once.lines.iter().zip(&d.lines) {
+            assert!((x.x1 - y.x1).abs() < 0.01 && (x.x2 - y.x2).abs() < 0.01 && (x.y1 - y.y1).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn cleaning_up_closes_an_empty_band() {
+        let mut d = Diagram::new("Test");
+        let spine = d.add_line(Preset::DottedDrop, 50.0, 100.0);
+        {
+            let l = d.line_mut(&spine).unwrap();
+            (l.x1, l.y1, l.x2, l.y2) = (50.0, 100.0, 50.0, 500.0);
+        }
+        let upper = d.add_line(Preset::Base, 140.0, 100.0);
+        let lower = d.add_line(Preset::Base, 140.0, 500.0);
+        d.line_mut(&upper).unwrap().joint = Some(Joint { host: spine.clone(), t: 0.0, s: 0.0 });
+        d.line_mut(&lower).unwrap().joint = Some(Joint { host: spine.clone(), t: 1.0, s: 0.0 });
+        d.reconcile();
+        d.clean_up(&std::collections::HashMap::new());
+        let (up, low, sp) = (d.line(&upper).unwrap(), d.line(&lower).unwrap(), d.line(&spine).unwrap());
+        assert!((low.y1 - up.y1 - 30.0).abs() < 0.01, "{}", low.y1 - up.y1);
+        assert!((sp.y2 - low.y1).abs() < 0.01 && (sp.y1 - up.y1).abs() < 0.01, "the spine still reaches both");
+    }
+
+    #[test]
+    fn cleaning_up_leaves_nothing_drawn_over_anything_else() {
+        let mut d = Diagram::new("Test");
+        let spine = d.add_line(Preset::DottedDrop, 50.0, 100.0);
+        {
+            let l = d.line_mut(&spine).unwrap();
+            (l.x1, l.y1, l.x2, l.y2) = (50.0, 100.0, 50.0, 200.0);
+        }
+        let mut sizes = std::collections::HashMap::new();
+        // Two clauses hung from the same place on the spine, one over the
+        // other, and each with something hanging under its first word.
+        for n in 0..2 {
+            let base = d.add_line(Preset::Base, 140.0, 200.0);
+            d.line_mut(&base).unwrap().joint = Some(Joint { host: spine.clone(), t: 1.0, s: 0.0 });
+            for (m, t) in [0.3, 0.7].into_iter().enumerate() {
+                let word = d.add_free_label(format!("word{n}{m}"), 0.0, 0.0);
+                d.set_rest(&word, &base, t);
+                sizes.insert(word, (50.0, 18.0));
+            }
+            let slant = d.add_line(Preset::Slant, 100.0, 200.0);
+            d.line_mut(&slant).unwrap().joint = Some(Joint { host: base.clone(), t: 0.3, s: 0.0 });
+            let shelf = d.add_line(Preset::Base, 200.0, 240.0);
+            d.line_mut(&shelf).unwrap().joint = Some(Joint { host: slant.clone(), t: 1.0, s: 0.0 });
+            let under = d.add_free_label(format!("under{n}"), 0.0, 0.0);
+            d.set_rest(&under, &shelf, 0.5);
+            sizes.insert(under, (120.0, 18.0));
+        }
+        d.reconcile();
+        assert!(d.clashes(&sizes) > 0);
+        d.clean_up(&sizes);
+        assert_eq!(d.clashes(&sizes), 0);
+        // And nothing was let go of to do it.
+        assert_eq!(d.lines.iter().filter(|l| l.joint.is_some()).count(), 6);
+    }
+
+    /// Clean up a real diagram and write it beside itself, to be looked at:
+    /// `OMAVERSE_DIAGRAM` names it and `OMAVERSE_OUT` where the result goes.
+    /// Words are taken as so wide a letter, there being no screen to ask.
+    #[test]
+    #[ignore]
+    fn a_diagram_is_cleaned_to_a_file() {
+        let (Ok(from), Ok(to)) = (std::env::var("OMAVERSE_DIAGRAM"), std::env::var("OMAVERSE_OUT")) else { return };
+        let mut d = Diagram::parse(&std::fs::read_to_string(from).unwrap()).unwrap();
+        let sizes = d.labels.iter().map(|l| (l.id.clone(), (l.text.chars().count() as f64 * 7.6 + 4.0, 20.0))).collect();
+        println!("drawn over one another before: {}", d.clashes(&sizes));
+        d.clean_up(&sizes);
+        println!("and after: {}", d.clashes(&sizes));
+        std::fs::write(to, d.to_toml()).unwrap();
+    }
 }

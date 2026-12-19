@@ -418,6 +418,16 @@ pub fn install_tags(buffer: &gtk::TextBuffer) {
             .foreground("rgba(140,143,150,1)")
             .build(),
     );
+    // A prompt is for the preacher and not for saying: set apart on a ground
+    // of its own, in a colour that is not the words'.
+    table.add(
+        &gtk::TextTag::builder()
+            .name("w-prompt")
+            .style(gtk4::pango::Style::Italic)
+            .foreground("#c8791a")
+            .build(),
+    );
+    table.add(&gtk::TextTag::builder().name("w-prompt-ground").paragraph_background("rgba(230,150,40,0.13)").build());
     table.add(
         &gtk::TextTag::builder()
             .name("w-link")

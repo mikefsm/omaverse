@@ -175,6 +175,13 @@ impl Canvas {
         detach.set_sensitive(false);
         palette.append(&detach);
 
+        let tidy = gtk::Button::with_label("Clean up");
+        tidy.set_tooltip_text(Some(
+            "Straighten the lines, space the words evenly along them and close up \
+             the gaps. Nothing is detached, and Ctrl+Z puts it back.",
+        ));
+        palette.append(&tidy);
+
         let delete = gtk::Button::from_icon_name("user-trash-symbolic");
         delete.set_tooltip_text(Some("Remove what is selected (Delete)"));
         palette.append(&delete);
@@ -315,6 +322,10 @@ impl Canvas {
         {
             let c = canvas.handle();
             delete.connect_clicked(move |_| c.delete_selected());
+        }
+        {
+            let c = canvas.handle();
+            tidy.connect_clicked(move |_| c.clean_up());
         }
         {
             let c = canvas.handle();
@@ -483,10 +494,7 @@ impl Canvas {
 
             let mut measured = Vec::new();
             for label in &d.labels {
-                let layout = area.create_pango_layout(Some(&label.text));
-                layout.set_font_description(Some(&pango::FontDescription::from_string(
-                    "SBL BibLit, SBL Greek, SBL Hebrew 15",
-                )));
+                let layout = word_layout(area, &label.text);
                 let baseline = layout.baseline() as f64 / pango::SCALE as f64;
                 let (w, h) = layout.pixel_size();
                 let (ax, ay, angle) = d.anchor_of(label);
@@ -916,6 +924,26 @@ impl Handle {
         self.changed();
     }
 
+    /// Tidy the whole drawing, as one step that can be taken back.
+    fn clean_up(&self) {
+        let sizes: std::collections::HashMap<String, (f64, f64)> = match self.doc.borrow().as_ref() {
+            Some(d) => d
+                .labels
+                .iter()
+                .map(|l| {
+                    let (w, h) = word_layout(&self.area, &l.text).pixel_size();
+                    (l.id.clone(), (w as f64, h as f64))
+                })
+                .collect(),
+            None => return,
+        };
+        self.checkpoint();
+        if let Some(d) = self.doc.borrow_mut().as_mut() {
+            d.clean_up(&sizes);
+        }
+        self.changed();
+    }
+
     fn changed(&self) {
         self.sync_detach();
         self.area.queue_draw();
@@ -1162,6 +1190,17 @@ impl Handle {
 }
 
 /// A small drawing of a stroke, for its palette button.
+/// A word as it is written on the canvas. Its size is given in the diagram's
+/// own units and not in points, so that it is the same size against the
+/// lines whatever the screen is.
+fn word_layout(area: &gtk::DrawingArea, text: &str) -> pango::Layout {
+    let layout = area.create_pango_layout(Some(text));
+    let mut font = pango::FontDescription::from_string("SBL BibLit, SBL Greek, SBL Hebrew, serif");
+    font.set_absolute_size(crate::diagram::WORD_SIZE * pango::SCALE as f64);
+    layout.set_font_description(Some(&font));
+    layout
+}
+
 fn stroke_icon(preset: Preset) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder().content_width(22).content_height(22).build();
     area.set_draw_func(move |a, cr, w, h| {
