@@ -52,13 +52,20 @@ button.oma-cell { padding: 1px 6px 3px 6px; min-height: 0; min-width: 0; border-
 button.oma-cell:focus { background: alpha(@accent_bg_color, 0.14); }
 .oma-key { font-size: 10.5pt; opacity: 0.75; font-style: italic; }
 .oma-verse { font-size: 8pt; opacity: 0.5; min-height: 12px; }
-.oma-step-word { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 40pt; }
-button.oma-step-near { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 22pt; font-weight: normal; opacity: 0.35; }
+.oma-step-word { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 48pt; }
+.oma-stepper entry { font-size: 13.5pt; min-height: 40px; }
+.oma-stepper .oma-group { font-size: 10pt; }
+.oma-stepper .oma-key { font-size: 12.5pt; }
+.oma-stepper .oma-step-ask { font-size: 10pt; }
+.oma-stepper .oma-chip-pick { font-size: 11.5pt; }
+.oma-step-verdict { color: @warning_color; font-weight: 600; }
+button.oma-step-near { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 26pt; font-weight: normal; opacity: 0.35; }
 button.oma-step-near:hover { opacity: 0.7; }
 .oma-step-ask { font-size: 8.5pt; opacity: 0.6; }
 button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 5px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.oma-home-title { font-size: 26pt; font-weight: 800; }
 .oma-read-heading { font-weight: 700; opacity: 0.7; }
 .oma-read-panel { padding: 10px 28px 12px 28px; border-top: 1px solid alpha(currentColor, 0.15); }
 .oma-read-word { font-size: 20pt; font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; }
@@ -158,6 +165,7 @@ pub struct App {
     /// The interlinear surface, shown instead of the outline for a sheet.
     grid: WordGrid,
     stepper: Stepper,
+    home: crate::home::Home,
     /// Set while a text is being fetched for reading, so it is asked for once.
     fetching: Cell<bool>,
     fetch_queue: RefCell<Vec<source::Corpus>>,
@@ -314,19 +322,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         .position(wstate.paned.unwrap_or(300))
         .build();
 
-    let new_from_empty = gtk::Button::with_label("New outline");
-    new_from_empty.add_css_class("suggested-action");
-    new_from_empty.add_css_class("pill");
-    new_from_empty.set_halign(gtk::Align::Center);
-    let empty = adw::StatusPage::builder()
-        .icon_name("view-list-symbolic")
-        .title("Nothing open")
-        .description(
-            "Pick a document from the library, or start an outline. Interlinears \
-             and diagrams are made from the + menu and from a sheet.",
-        )
-        .child(&new_from_empty)
-        .build();
+    let home = crate::home::Home::new();
 
     let grid = WordGrid::new();
     let stepper = Stepper::new();
@@ -335,7 +331,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     let canvas = Canvas::new();
 
     let stack = gtk::Stack::new();
-    stack.add_named(&empty, Some("empty"));
+    // The page shown when nothing is open is the home page.
+    stack.add_named(&home.root, Some("empty"));
     stack.add_named(&paned, Some("doc"));
     stack.add_named(&grid.root, Some("interlinear"));
     stack.add_named(&stepper.root, Some("stepper"));
@@ -376,6 +373,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     let sidebar = adw::ToolbarView::new();
     sidebar.add_top_bar(&sb_header);
     // Reading sits above the documents: it is not one of them.
+    let home_btn = gtk::Button::from_icon_name("go-home-symbolic");
+    home_btn.set_tooltip_text(Some("Home: what there is to do today"));
     let plan_btn = gtk::Button::builder().label("Reading plan").hexpand(true).build();
     plan_btn.set_tooltip_text(Some("The next sitting of the reading plan"));
     let read_btn = gtk::Button::builder().label("Read").hexpand(true).build();
@@ -385,6 +384,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     reading_bar.set_margin_end(8);
     reading_bar.set_margin_top(4);
     reading_bar.set_margin_bottom(6);
+    reading_bar.append(&home_btn);
     reading_bar.append(&plan_btn);
     reading_bar.append(&read_btn);
     lib_scroll.set_vexpand(true);
@@ -530,6 +530,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         doc_overlay: doc_overlay.clone(),
         grid,
         stepper,
+        home,
         fetching: Cell::new(false),
         fetch_queue: RefCell::new(Vec::new()),
         fetch_quiet: Cell::new(false),
@@ -647,6 +648,41 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         app.reader.set_library(&library);
         app.planner.set_library(&library);
         let a = app.clone();
+        home_btn.connect_clicked(move |_| a.show_home());
+        // However the window comes to have nothing open, the home page is
+        // set out afresh -- once it is clear that it is staying there.
+        let a = app.clone();
+        app.stack.connect_visible_child_name_notify(move |stack| {
+            if stack.visible_child_name().as_deref() != Some("empty") {
+                return;
+            }
+            let a = a.clone();
+            glib::idle_add_local_once(move || {
+                if a.stack.visible_child_name().as_deref() == Some("empty") {
+                    a.fill_home();
+                }
+            });
+        });
+        let a = app.clone();
+        app.home.connect_ask(move |ask| {
+            use crate::home::Ask;
+            match ask {
+                Ask::Open(path) => a.open(&path),
+                Ask::Reading(passage) => {
+                    if let Some(corpus) = a.planner.corpus() {
+                        a.reader.open_passage(corpus, &passage);
+                        a.show_reading(false);
+                    }
+                }
+                Ask::Plan => a.show_reading(true),
+                Ask::Read => {
+                    a.reader.resume();
+                    a.show_reading(false);
+                }
+                Ask::NewOutline => a.new_outline(),
+            }
+        });
+        let a = app.clone();
         plan_btn.connect_clicked(move |_| a.show_reading(true));
         let a = app.clone();
         read_btn.connect_clicked(move |_| {
@@ -660,6 +696,11 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                 a.wtitle.set_title(&title);
                 a.window.set_title(Some(&format!("{title} — Omaverse")));
             }
+        });
+        let a = app.clone();
+        app.reader.connect_done(move |passage| {
+            a.planner.mark_read(&passage);
+            a.show_reading(true);
         });
         let a = app.clone();
         app.reader.connect_back(move || a.show_reading(true));
@@ -723,10 +764,6 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             popover.popup();
         });
         libbox.add_controller(right_click);
-    }
-    {
-        let a = app.clone();
-        new_from_empty.connect_clicked(move |_| a.new_outline());
     }
     {
         let a = app.clone();
@@ -1207,8 +1244,11 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
 
     app.install_gutter();
     app.refresh_library();
-    if let Some(p) = cli.or(wstate.last_file).filter(|p| p.exists()) {
-        app.open(&p);
+    // The program opens on the home page, which has what was last worked on
+    // at the top of its list, unless it was asked for a document.
+    match cli.filter(|p| p.exists()) {
+        Some(p) => app.open(&p),
+        None => app.fill_home(),
     }
     {
         // Once the window is up, so that nothing waits on it.
@@ -4371,6 +4411,99 @@ impl App {
         self.refresh_library();
         self.save_window_state();
         self.toasts.add_toast(adw::Toast::new(&format!("{verb} “{title}”")));
+    }
+
+    /// Go to the home page, putting away whatever is open.
+    fn show_home(&self) {
+        self.dismiss_removal_offer();
+        if self.path.borrow().is_some() {
+            self.save_doc();
+            self.save_state();
+            self.dirty_doc.set(false);
+            self.dirty_state.set(false);
+        }
+        self.reader.save();
+        self.close_document();
+        self.details_bar.set_visible(false);
+        self.libbox.unselect_all();
+        self.fill_home();
+    }
+
+    /// Set the home page out as things now stand: the plan, the sermons
+    /// that are coming, and what was last worked on.
+    fn fill_home(&self) {
+        use crate::home::{Coming, Page, Reading, Recent};
+        let today = glib::DateTime::now_local()
+            .ok()
+            .and_then(|now| now.format("%Y-%m-%d").ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let reading =
+            self.planner.summary().map(|(summary, fraction, next)| Reading { summary, fraction, next });
+
+        let root = self.cfg.borrow().outline_dir.clone();
+        let mut coming = Vec::new();
+        for group in library::scan(&root) {
+            for worked in &group.passages {
+                // The sermon itself, if it has been begun, and otherwise
+                // whatever there is of the passage.
+                let sermon = worked.dir.join(crate::passage::Piece::Sermon.file_name());
+                let open = match sermon.exists() {
+                    true => sermon,
+                    false => match worked.entries.first() {
+                        Some(entry) => entry.path.clone(),
+                        None => continue,
+                    },
+                };
+                for preached in worked.passage.preached.iter().filter(|p| p.date >= today) {
+                    let mut detail: Vec<String> = Vec::new();
+                    detail.extend(preached.place.clone());
+                    detail.extend(worked.passage.series.clone());
+                    coming.push(Coming {
+                        date: preached.date.clone(),
+                        what: match &worked.passage.title {
+                            Some(title) => format!("{} — {title}", worked.passage.reference),
+                            None => worked.passage.reference.clone(),
+                        },
+                        detail: detail.join("  ·  "),
+                        open: open.clone(),
+                    });
+                }
+            }
+        }
+        coming.sort_by(|a, b| a.date.cmp(&b.date));
+        coming.truncate(5);
+
+        let recent = self
+            .recent
+            .borrow()
+            .iter()
+            .filter(|path| path.exists())
+            .take(6)
+            .map(|path| {
+                let passage = crate::passage::folder_of(path).and_then(|dir| crate::passage::Passage::load(&dir));
+                match passage {
+                    Some(passage) => Recent {
+                        title: crate::passage::piece_label(path),
+                        detail: match &passage.title {
+                            Some(title) => format!("{} — {title}", passage.reference),
+                            None => passage.reference.clone(),
+                        },
+                        path: path.clone(),
+                    },
+                    None => Recent {
+                        title: library::title_of(path),
+                        detail: path
+                            .parent()
+                            .and_then(|dir| dir.file_name())
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        path: path.clone(),
+                    },
+                }
+            })
+            .collect();
+        self.home.fill(&Page { reading, coming, recent }, &today);
     }
 
     /// Show the reading plan, or the reader, in place of a document.

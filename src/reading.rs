@@ -134,6 +134,9 @@ pub struct Plan {
     pub readings: Vec<String>,
     #[serde(default)]
     pub sittings: Vec<Sitting>,
+    /// The passages of the next sitting that have been read through already.
+    #[serde(default)]
+    pub done: Vec<String>,
 }
 
 /// What there is to read in a sitting.
@@ -185,7 +188,22 @@ impl Plan {
             return;
         }
         self.place += new.len();
+        self.done.clear();
         self.sittings.push(Sitting { date: date.to_string(), new });
+    }
+
+    /// A passage of the next sitting has been read through.
+    pub fn mark_read(&mut self, reading: &str) {
+        if !self.done.iter().any(|r| r == reading) {
+            self.done.push(reading.to_string());
+        }
+    }
+
+    /// Whether everything in the next sitting has been read through.
+    pub fn all_read(&self) -> bool {
+        let today = self.today();
+        let mut all = today.review.iter().chain(&today.new).peekable();
+        all.peek().is_some() && all.all(|r| self.done.contains(r))
     }
 
     /// Take the last sitting back, as though it had not been finished.
@@ -295,6 +313,7 @@ mod tests {
             place: 0,
             readings: (1..=readings).map(|n| format!("John {n}:1-9")).collect(),
             sittings: Vec::new(),
+            done: Vec::new(),
         }
     }
 
@@ -359,6 +378,21 @@ mod tests {
         assert!(p.today().new.is_empty());
         p.finish("2026-12-21");
         assert_eq!(p.sittings.len(), 3, "there is nothing to finish after the end");
+    }
+
+    #[test]
+    fn passages_are_ticked_off_until_the_sitting_is_finished() {
+        let mut p = plan(5, 1);
+        p.finish("2026-12-18");
+        assert!(!p.all_read());
+        p.mark_read("John 1:1-9");
+        p.mark_read("John 1:1-9");
+        assert_eq!(p.done.len(), 1);
+        assert!(!p.all_read(), "the new one is still to read");
+        p.mark_read("John 2:1-9");
+        assert!(p.all_read());
+        p.finish("2026-12-19");
+        assert!(p.done.is_empty() && !p.all_read());
     }
 
     #[test]

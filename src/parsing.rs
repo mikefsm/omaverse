@@ -341,6 +341,83 @@ pub fn read(language: Language, text: &str) -> Option<Picks> {
     rest.is_empty().then_some(picks)
 }
 
+/// How a parsing worked out compares with the one in the key. `None` is
+/// right. Otherwise it is what to look at again -- `Tense`, `Case` -- where
+/// that can be told, and nothing where it cannot.
+///
+/// The key says some things the choices do not: that an aorist is a second
+/// aorist, that a verb is deponent, that a noun is a title. Those are not
+/// held against the answer.
+pub fn differs(language: Language, mine: &str, key: &str) -> Option<Vec<&'static str>> {
+    let parts = |text: &str| -> Vec<String> {
+        text.to_lowercase()
+            .split(" + ")
+            .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|part| !part.is_empty())
+            // The key writes a conjunction joined to a verb as `c`.
+            .map(|part| if part == "c" { "conj".to_string() } else { part })
+            .collect()
+    };
+    let (mine, key) = (parts(mine), parts(key));
+    if mine.len() != key.len() {
+        return Some(vec!["how many parts the word has"]);
+    }
+    let mut wrong: Vec<&'static str> = Vec::new();
+    for (mine, key) in mine.iter().zip(&key) {
+        if mine == key {
+            continue;
+        }
+        let (Some(mine), Some(key)) = (read(language, mine), understood(language, key)) else {
+            return Some(Vec::new());
+        };
+        let mut names: Vec<&'static str> = mine.iter().chain(&key).map(|(name, _)| *name).collect();
+        names.dedup();
+        for name in names {
+            if picked(&mine, name) != picked(&key, name) && !wrong.contains(&name) {
+                wrong.push(name);
+            }
+        }
+    }
+    (!wrong.is_empty()).then_some(wrong)
+}
+
+/// Read a part of the key's parsing, leaving out what the choices have no
+/// word for.
+fn understood(language: Language, part: &str) -> Option<Picks> {
+    let plain: Vec<&str> = part
+        .split(' ')
+        .map(|word| match word {
+            "2aor" => "aor",
+            "2fut" => "fut",
+            "2perf" => "perf",
+            "2plupf" => "plupf",
+            other => other,
+        })
+        .collect();
+    if let Some(picks) = read(language, &plain.join(" ")) {
+        return Some(picks);
+    }
+    // One word too many, or two: find which.
+    let without = |skip: &[usize]| -> Option<Picks> {
+        let kept: Vec<&str> =
+            plain.iter().enumerate().filter(|(n, _)| !skip.contains(n)).map(|(_, w)| *w).collect();
+        read(language, &kept.join(" "))
+    };
+    for a in 0..plain.len() {
+        if let Some(picks) = without(&[a]) {
+            return Some(picks);
+        }
+    }
+    for a in 0..plain.len() {
+        for b in a + 1..plain.len() {
+            if let Some(picks) = without(&[a, b]) {
+                return Some(picks);
+            }
+        }
+    }
+    None
+}
+
 /// The longest answer to a question that the text begins with. Unless it
 /// joins, it has to end where a word does.
 fn longest(group: &Group, text: &str, joins: bool) -> Option<Choice> {
@@ -477,4 +554,26 @@ mod tests {
             assert!(read(Language::Greek, &said).is_some(), "{code}: {said}");
         }
     }
+    #[test]
+    fn a_parsing_is_checked_against_the_key() {
+        use Language::{Greek, Hebrew};
+        assert_eq!(differs(Greek, "noun dat sg fem", "noun dat sg fem"), None);
+        assert_eq!(differs(Greek, " Noun  dat sg fem ", "noun dat sg fem"), None);
+        assert_eq!(differs(Greek, "noun gen sg fem", "noun dat sg fem"), Some(vec!["Case"]));
+        assert_eq!(differs(Greek, "verb pres act ind 3sg", "verb aor mid ind 3pl"), Some(vec!["Tense", "Voice", "Number"]));
+        assert_eq!(differs(Greek, "adj nom sg masc", "noun nom sg masc"), Some(vec!["Part of speech"]));
+        // What the key says beyond the choices is not held against it.
+        assert_eq!(differs(Greek, "verb aor mid ind 3sg", "verb 2aor mid dep ind 3sg"), None);
+        assert_eq!(differs(Greek, "noun acc sg masc", "noun acc sg masc title"), None);
+        assert_eq!(differs(Greek, "noun acc pl masc", "noun acc sg masc title"), Some(vec!["Number"]));
+        // Something left unsaid is something to look at.
+        assert_eq!(differs(Greek, "noun dat", "noun dat sg fem"), Some(vec!["Number", "Gender"]));
+        // Parts are compared in turn.
+        assert_eq!(differs(Hebrew, "conj + qal wayyiqtol 3ms", "c + qal wayyiqtol 3ms"), None);
+        assert_eq!(differs(Hebrew, "prep + noun ms abs", "prep + noun ms cstr"), Some(vec!["State"]));
+        assert_eq!(differs(Hebrew, "noun ms cstr", "prep + noun ms cstr"), Some(vec!["how many parts the word has"]));
+        // And what cannot be read is only known to differ.
+        assert_eq!(differs(Greek, "something else", "noun dat sg fem"), Some(vec![]));
+    }
+
 }

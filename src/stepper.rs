@@ -54,6 +54,10 @@ struct Inner {
     /// Set while the parsing is being written from the choices, so that
     /// writing it is not taken for typing.
     writing: Cell<bool>,
+    /// What is said when the parsing is not the text's, and whether it has
+    /// been said of this word as it stands: asked again, it gives way.
+    verdict: gtk::Label,
+    warned: Cell<bool>,
     on_change: OnChange,
 }
 
@@ -106,7 +110,15 @@ impl Stepper {
         steps.append(&unfinished);
         steps.append(&next);
 
+        let verdict = gtk::Label::new(None);
+        verdict.add_css_class("oma-step-verdict");
+        verdict.set_halign(gtk::Align::Start);
+        verdict.set_wrap(true);
+        verdict.set_xalign(0.0);
+        verdict.set_visible(false);
+
         let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.add_css_class("oma-stepper");
         column.set_margin_top(18);
         column.set_margin_bottom(32);
         column.set_margin_start(18);
@@ -143,12 +155,18 @@ impl Stepper {
             parse: RefCell::new(None),
             chips,
             writing: Cell::new(false),
+            verdict,
+            warned: Cell::new(false),
             on_change: RefCell::new(None),
         });
 
-        for (button, by) in [(&previous, -1isize), (&before, -1), (&next, 1), (&after, 1)] {
+        for (button, by) in [(&previous, -1isize), (&before, -1), (&after, 1)] {
             let me = inner.clone();
             button.connect_clicked(move |_| me.step(by));
+        }
+        {
+            let me = inner.clone();
+            next.connect_clicked(move |_| me.done());
         }
         {
             let me = inner.clone();
@@ -207,6 +225,47 @@ pub fn first_unfinished(words: &[Word], from: usize) -> Option<usize> {
 }
 
 impl Inner {
+    /// The word is done: go on, if its parsing is the text's. If it is not,
+    /// say so, and what to look at; asked a second time, go on anyway.
+    fn done(self: &Rc<Self>) {
+        let wrong = {
+            let words = self.words.borrow();
+            words.get(self.at.get()).and_then(|word| {
+                let mine = word.parse.as_deref().unwrap_or("").trim();
+                let key = word.key("parse")?;
+                if mine.is_empty() {
+                    return None;
+                }
+                parsing::differs(self.language.get(), mine, key)
+            })
+        };
+        let Some(wrong) = wrong else { return self.step(1) };
+        if self.warned.replace(true) {
+            return self.step(1);
+        }
+        let look = match wrong.as_slice() {
+            [] => String::new(),
+            // With the wrong part of speech the rest is beside the point.
+            many if many.contains(&"Part of speech") => " Look again at the part of speech.".to_string(),
+            [one] => format!(" Look again at {}.", one.to_lowercase()),
+            many => {
+                let names: Vec<String> = many.iter().map(|n| n.to_lowercase()).collect();
+                let (last, rest) = names.split_last().expect("more than one");
+                format!(" Look again at {} and {last}.", rest.join(", "))
+            }
+        };
+        self.verdict.set_text(&format!("That is not how the text is parsed.{look}"));
+        self.verdict.set_visible(true);
+        self.next.set_label("Go on anyway");
+    }
+
+    /// Nothing has been said against the word as it now stands.
+    fn forgive(&self) {
+        self.warned.set(false);
+        self.verdict.set_visible(false);
+        self.next.set_label("Next");
+    }
+
     fn step(self: &Rc<Self>, by: isize) {
         let to = self.at.get() as isize + by;
         if to >= 0 && (to as usize) < self.words.borrow().len() {
@@ -227,6 +286,26 @@ impl Inner {
     /// Show one word: itself, its neighbours, and its fields.
     fn load(self: &Rc<Self>, at: usize) {
         self.at.set(at);
+        self.forgive();
+        // The dictionary form is looked up, not worked out: it is filled in
+        // from the key the first time the word is come to.
+        let filled = {
+            let mut words = self.words.borrow_mut();
+            words.get_mut(at).and_then(|word| {
+                let key = word.key("lemma")?.to_string();
+                if word.lemma.as_deref().unwrap_or("").trim().is_empty() {
+                    word.set_field("lemma", &key);
+                    Some((word.id.clone(), key))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((id, key)) = filled {
+            if let Some(f) = self.on_change.borrow().as_ref() {
+                f(&id, "lemma", &key);
+            }
+        }
         let (word, count, before, after) = {
             let words = self.words.borrow();
             let Some(word) = words.get(at).cloned() else { return };
@@ -249,7 +328,6 @@ impl Inner {
         self.before.set_sensitive(!before.is_empty());
         self.after.set_sensitive(!after.is_empty());
         self.previous.set_sensitive(at > 0);
-        self.next.set_sensitive(at + 1 < count);
 
         while let Some(child) = self.fields.first_child() {
             self.fields.remove(&child);
@@ -280,9 +358,31 @@ impl Inner {
             line.append(&entry);
             self.fields.append(&line);
 
-            // The sheet knows the answer. It is shown when asked for, one
-            // field at a time, and is out of sight again at the next word.
-            if let Some(answer) = word.key(&name) {
+            // The dictionary form is there already, and out of sight until
+            // it is asked for, so that it can be thought of first.
+            if name == "lemma" && word.key("lemma").is_some() {
+                entry.set_visible(false);
+                let hidden = gtk::Label::new(Some("Filled in from the text"));
+                hidden.add_css_class("dim-label");
+                hidden.set_halign(gtk::Align::Start);
+                hidden.set_hexpand(true);
+                line.prepend(&hidden);
+                let reveal = gtk::Button::builder()
+                    .icon_name("view-reveal-symbolic")
+                    .tooltip_text("Show or hide the dictionary form")
+                    .build();
+                reveal.add_css_class("flat");
+                reveal.set_focus_on_click(false);
+                line.append(&reveal);
+                let shown = entry.clone();
+                reveal.connect_clicked(move |_| {
+                    let show = hidden.is_visible();
+                    shown.set_visible(show);
+                    hidden.set_visible(!show);
+                });
+            } else if let Some(answer) = word.key(&name) {
+                // The sheet knows the answer. It is shown when asked for, one
+                // field at a time, and is out of sight again at the next word.
                 let said = gtk::Label::new(Some(answer));
                 said.add_css_class("oma-key");
                 said.set_halign(gtk::Align::Start);
@@ -310,6 +410,9 @@ impl Inner {
                     if let Some(f) = me.on_change.borrow().as_ref() {
                         f(&id, &name, &value);
                     }
+                    if name == "parse" {
+                        me.forgive();
+                    }
                     // A parsing typed into is read again for what was chosen.
                     if name == "parse" && !me.writing.get() {
                         me.read_parse(&value);
@@ -319,11 +422,14 @@ impl Inner {
             }
             {
                 let me = self.clone();
-                entry.connect_activate(move |_| me.step(1));
+                entry.connect_activate(move |_| me.done());
             }
 
             if name == "parse" {
                 *self.parse.borrow_mut() = Some(entry.clone());
+                // What is said of the parsing goes under it, where it is
+                // being looked at.
+                self.fields.append(&self.verdict);
                 self.fields.append(&self.chips);
                 self.read_parse(word.parse.as_deref().unwrap_or(""));
                 self.fill_chips();

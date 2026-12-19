@@ -4,6 +4,7 @@ mod config;
 mod diagram;
 mod docview;
 mod edit;
+mod home;
 mod interlinear;
 mod library;
 mod model;

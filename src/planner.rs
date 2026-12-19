@@ -20,6 +20,10 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// How far along the plan is, as a line and as a fraction, and the next
+/// sitting's passages with whether each has been read.
+pub type Summary = (String, f64, Vec<(String, bool)>);
+
 type OnOpen = RefCell<Option<Box<dyn Fn(Corpus, String)>>>;
 type OnFetch = RefCell<Option<Box<dyn Fn(Corpus)>>>;
 
@@ -43,8 +47,6 @@ struct Inner {
     /// The books of the text being planned, in the order chosen, and whether
     /// each is to be read.
     order: RefCell<Vec<(String, bool)>>,
-    /// Passages opened since the screen was last drawn for a new sitting.
-    opened: RefCell<Vec<String>>,
     /// Whether the list being edited is a plan under way and not a new one.
     editing: Cell<bool>,
     setting: Cell<bool>,
@@ -274,7 +276,6 @@ impl Planner {
             library: RefCell::new(PathBuf::new()),
             plan: RefCell::new(None),
             order: RefCell::new(Vec::new()),
-            opened: RefCell::new(Vec::new()),
             editing: Cell::new(false),
             setting: Cell::new(false),
             pages: pages.clone(),
@@ -399,7 +400,6 @@ impl Planner {
                 if let Some(plan) = me.plan.borrow_mut().as_mut() {
                     plan.finish(&today());
                 }
-                me.opened.borrow_mut().clear();
                 me.keep();
                 me.show();
             });
@@ -474,13 +474,41 @@ impl Planner {
     pub fn set_library(&self, library: &Path) {
         *self.inner.library.borrow_mut() = library.to_path_buf();
         *self.inner.plan.borrow_mut() = Plan::load(library);
-        self.inner.opened.borrow_mut().clear();
     }
 
     /// Show the sitting that is next, or the making of a plan if there is
     /// none.
     pub fn show(&self) {
         self.inner.show();
+    }
+
+    /// The text the plan is of, if there is a plan.
+    pub fn corpus(&self) -> Option<Corpus> {
+        self.inner.plan.borrow().as_ref().and_then(|p| Corpus::from_key(&p.corpus))
+    }
+
+    /// A passage of the sitting has been read through.
+    pub fn mark_read(&self, reading: &str) {
+        if let Some(plan) = self.inner.plan.borrow_mut().as_mut() {
+            plan.mark_read(reading);
+        }
+        self.inner.keep();
+    }
+
+    /// What the plan has to say for itself in a line or two, for the home
+    /// page: how far along it is, and what the next sitting holds.
+    pub fn summary(&self) -> Option<Summary> {
+        let plan = self.inner.plan.borrow();
+        let plan = plan.as_ref()?;
+        let corpus = Corpus::from_key(&plan.corpus).unwrap_or(Corpus::GreekNt);
+        let (at, of) = (plan.place.min(plan.readings.len()), plan.readings.len());
+        let today = plan.today();
+        let next = today.review.iter().chain(&today.new).map(|r| (r.clone(), plan.done.contains(r))).collect();
+        Some((
+            format!("{}  ·  {at} of {of} passages read", corpus.label()),
+            if of == 0 { 0.0 } else { at as f64 / of as f64 },
+            next,
+        ))
     }
 
     /// The text that was wanted has been fetched.
@@ -541,22 +569,17 @@ impl Inner {
             self.sitting.remove(&row);
         }
         let sitting = plan.today();
-        let opened = self.opened.borrow().clone();
         let again = sitting.review.iter().map(|r| (r, true));
         for (reading, review) in again.chain(sitting.new.iter().map(|r| (r, false))) {
             let row = adw::ActionRow::builder().title(reading.as_str()).activatable(true).build();
             row.set_subtitle(if review { "Read again" } else { "New" });
-            if opened.contains(reading) {
+            if plan.done.contains(reading) {
                 row.add_prefix(&gtk::Image::from_icon_name("object-select-symbolic"));
             }
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             let me = self.clone();
             let (reading, corpus) = (reading.clone(), corpus);
-            row.connect_activated(move |row| {
-                if !me.opened.borrow().contains(&reading) {
-                    me.opened.borrow_mut().push(reading.clone());
-                    row.add_prefix(&gtk::Image::from_icon_name("object-select-symbolic"));
-                }
+            row.connect_activated(move |_| {
                 if let Some(f) = me.on_open.borrow().as_ref() {
                     f(corpus, reading.clone());
                 }
@@ -565,9 +588,11 @@ impl Inner {
         }
         self.sitting.set_visible(!sitting.review.is_empty() || !sitting.new.is_empty());
         self.finish.set_sensitive(!sitting.new.is_empty());
+        let all_read = plan.all_read();
         self.undo.set_sensitive(!plan.sittings.is_empty());
         self.note.set_text(&match (plan.finished(), plan.read_on(&today())) {
             (true, _) => "Every passage of the plan has been read. What is listed is the last of the reviewing.".to_string(),
+            (false, _) if all_read => "Everything here has been read. Finish the sitting to move on.".to_string(),
             (false, true) => "A sitting was finished today. This is the one after it, whenever you come to it.".to_string(),
             (false, false) => "Reviews come first. Nothing is ever overdue: this is simply what comes next.".to_string(),
         });
@@ -788,8 +813,8 @@ impl Inner {
                 place,
                 readings,
                 sittings: Vec::new(),
+                done: Vec::new(),
             });
-            self.opened.borrow_mut().clear();
             self.start_at.set_text("");
         }
         self.keep();

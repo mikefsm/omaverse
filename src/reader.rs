@@ -20,10 +20,13 @@ use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+type OnDone = RefCell<Option<Box<dyn Fn(String)>>>;
 
 /// Called with a text that has to be fetched before it can be read.
 type OnFetch = RefCell<Option<Box<dyn Fn(Corpus)>>>;
@@ -106,6 +109,9 @@ struct Inner {
     to_plan: gtk::Button,
     on_back: RefCell<Option<Box<dyn Fn()>>>,
     on_moved: RefCell<Option<Box<dyn Fn()>>>,
+    read_it: gtk::Button,
+    /// Called with a passage from the plan that has been read through.
+    on_done: OnDone,
 }
 
 impl Reader {
@@ -143,6 +149,10 @@ impl Reader {
         let to_plan = gtk::Button::with_label("‹ Plan");
         to_plan.set_tooltip_text(Some("Back to the sitting"));
         to_plan.set_visible(false);
+        let read_it = gtk::Button::with_label("Reading done");
+        read_it.set_tooltip_text(Some("Mark this passage as read and go back to the plan"));
+        read_it.add_css_class("suggested-action");
+        read_it.set_visible(false);
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.add_css_class("toolbar");
         bar.append(&to_plan);
@@ -151,6 +161,10 @@ impl Reader {
         bar.append(&back);
         bar.append(&chapter_dd);
         bar.append(&on);
+        let bar_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        bar_gap.set_hexpand(true);
+        bar.append(&bar_gap);
+        bar.append(&read_it);
         let bar_scroll = gtk::ScrolledWindow::builder()
             .vscrollbar_policy(gtk::PolicyType::Never)
             .child(&bar)
@@ -328,7 +342,13 @@ impl Reader {
             to_plan: to_plan.clone(),
             on_back: RefCell::new(None),
             on_moved: RefCell::new(None),
+            read_it: read_it.clone(),
+            on_done: RefCell::new(None),
         });
+        {
+            let me = inner.clone();
+            read_it.connect_clicked(move |_| me.finish());
+        }
         {
             let me = inner.clone();
             to_plan.connect_clicked(move |_| {
@@ -458,9 +478,11 @@ impl Reader {
                 let at = me.selected.get();
                 match key {
                     gdk::Key::Escape => me.choose(None, false),
-                    gdk::Key::Tab | gdk::Key::Right if count > 0 => {
-                        me.choose(Some(at.map_or(0, |a| (a + 1).min(count - 1))), true)
-                    }
+                    gdk::Key::Tab | gdk::Key::Right if count > 0 => match at {
+                        Some(a) if a + 1 >= count => me.past_the_end(),
+                        Some(a) => me.choose(Some(a + 1), true),
+                        None => me.choose(Some(0), true),
+                    },
                     gdk::Key::ISO_Left_Tab | gdk::Key::Left if count > 0 => {
                         me.choose(Some(at.map_or(0, |a| a.saturating_sub(1))), true)
                     }
@@ -539,6 +561,10 @@ impl Reader {
     /// Called when something else is showing than was.
     pub fn connect_moved(&self, f: impl Fn() + 'static) {
         *self.inner.on_moved.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn connect_done(&self, f: impl Fn(String) + 'static) {
+        *self.inner.on_done.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn connect_back(&self, f: impl Fn() + 'static) {
@@ -673,6 +699,7 @@ impl Inner {
 
         let passage = self.passage.borrow().clone();
         self.to_plan.set_visible(passage.is_some());
+        self.read_it.set_visible(passage.is_some());
         let reference = passage.clone().unwrap_or_else(|| {
             let last = chapters.get(chapter as usize - 1).copied().unwrap_or(200);
             format!("{book} {chapter}:1-{last}")
@@ -838,7 +865,7 @@ impl Inner {
     }
 
     /// Grade the word in hand, and go on to the next.
-    fn grade(&self, grade: u8, onward: bool) {
+    fn grade(self: &Rc<Self>, grade: u8, onward: bool) {
         let Some(at) = self.selected.get() else { return };
         let Some(key) = self.shown.borrow().get(at).map(|w| w.key.clone()) else { return };
         self.known.borrow_mut().set(&key, grade);
@@ -849,6 +876,48 @@ impl Inner {
             self.choose(Some(at + 1), false);
         } else {
             self.choose(Some(at), false);
+            if onward {
+                self.past_the_end();
+            }
+        }
+    }
+
+    /// The last word on the page has been dealt with: the next verse, if
+    /// they are being shown one at a time, and otherwise the end of the
+    /// passage, which is asked about.
+    fn past_the_end(self: &Rc<Self>) {
+        if self.by_verse.get() && self.verse_at.get() + 1 < self.verses().len() {
+            self.verse_at.set(self.verse_at.get() + 1);
+            self.lay_out();
+            if !self.shown.borrow().is_empty() {
+                self.choose(Some(0), false);
+            }
+            return;
+        }
+        let Some(passage) = self.passage.borrow().clone() else { return };
+        let dlg = adw::AlertDialog::new(
+            Some(&format!("That is the end of {passage}")),
+            Some("Mark it as read and go back to the plan?"),
+        );
+        dlg.add_response("stay", "Keep reading");
+        dlg.add_response("done", "Reading done");
+        dlg.set_response_appearance("done", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("done"));
+        dlg.set_close_response("stay");
+        let me = self.clone();
+        dlg.connect_response(None, move |_, response| {
+            if response == "done" {
+                me.finish();
+            }
+        });
+        dlg.present(Some(&self.view));
+    }
+
+    /// The passage from the plan has been read through.
+    fn finish(&self) {
+        let Some(passage) = self.passage.borrow().clone() else { return };
+        if let Some(f) = self.on_done.borrow().as_ref() {
+            f(passage);
         }
     }
 

@@ -297,8 +297,15 @@ for anything the choices do not reach. **+ Another part** keeps what is chosen
 and starts on another part of the same word, for a prefix or a suffix.
 
 Where the sheet was filled in from a text, the eye beside a field shows the
-answer. `Enter` or **Next** goes on to the next word, `Page Up` and `Page Down`
-move either way, and **Next unfinished** skips to the next word still lacking a
+answer. The dictionary form is looked up, not worked out, so it is filled in
+for you and kept out of sight until its eye is pressed.
+
+`Enter` or **Next** goes on to the next word — once the parsing agrees with
+the text's. If it does not, you are told so and what to look at again (*the
+case*, *the tense and voice*) without being told the answer; `Enter` again
+goes on anyway. What the text says beyond the choices, as that an aorist is a
+second aorist or a verb deponent, is not held against you. `Page Up` and
+`Page Down` move either way without checking, and **Next unfinished** skips to the next word still lacking a
 gloss or a parsing. Everything is kept as it is entered. Press **Word by word**
 again to go back to the whole passage.
 
@@ -371,6 +378,13 @@ the wheel with `Ctrl` or `Cmd` held, zooms too.
 | `Shift`, on a stroke's end | The end moves one way only, across or up and down, so a line is made longer without being tilted |
 | `Ctrl`, on letting go | Puts the thing down without it taking hold of what is next to it |
 
+### Home
+
+The program opens on a page of what there is to do: the reading plan's next
+sitting, the sermons that have a date still to come with how far off each is,
+and the documents last worked on. Everything on it is opened by clicking it.
+The house above the Library comes back to it.
+
 ### Reading
 
 Two buttons above the Library are for reading a text through, which is a
@@ -393,6 +407,10 @@ Nothing is graded for you: meeting a word marks it *seen* and no more.
 | `Tab`, `→` | The next word |
 | `Shift+Tab`, `←` | The word before |
 | `Esc` | Let go of the word |
+
+Reading a passage from the plan, grading or passing the last word asks whether
+the reading is done; saying so ticks it off and goes back to the plan. So does
+**Reading done**, at any time.
 
 *Whole verse* grades every word of the verse at once, for a verse that is
 familiar. *Verse* shows one verse at a time. The rarity menu leaves common
