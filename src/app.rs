@@ -152,6 +152,8 @@ pub struct App {
     grid: WordGrid,
     stepper: Stepper,
     sheet: RefCell<Option<Interlinear>>,
+    /// The sheet as it was, for undo. A diagram and an outline keep their own.
+    sheet_history: RefCell<crate::interlinear::History>,
     /// The diagramming surface. It owns the open diagram; `App` only asks for
     /// it when saving.
     canvas: Canvas,
@@ -356,6 +358,18 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         .active(split.shows_sidebar())
         .build();
     header.pack_start(&sb_toggle);
+    // Undo and redo where they can be seen: the keys are easy to forget,
+    // and are not the same keys on every machine.
+    for (icon, action, tip) in [
+        ("edit-undo-symbolic", "win.undo", "Undo (Ctrl+Z)"),
+        ("edit-redo-symbolic", "win.redo", "Redo (Ctrl+Shift+Z)"),
+    ] {
+        let button = gtk::Button::from_icon_name(icon);
+        button.set_action_name(Some(action));
+        button.set_tooltip_text(Some(tip));
+        button.set_focus_on_click(false);
+        header.pack_start(&button);
+    }
     // Making a diagram is about the sheet you are looking at, so it belongs
     // here rather than only in the sidebar's "new document" menu.
     let to_diagram = gtk::Button::with_label("Diagram");
@@ -464,6 +478,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         grid,
         stepper,
         sheet: RefCell::new(None),
+        sheet_history: RefCell::new(Default::default()),
         canvas,
         speller: crate::spell::Speller::new(),
     });
@@ -496,6 +511,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         // button.
         let a = app.clone();
         app.stepper.connect_changed(move |id, field, value| {
+            a.sheet_checkpoint(Some(&format!("{id} {field}")));
             if let Some(word) = a.sheet.borrow_mut().as_mut().and_then(|s| s.word_mut(id)) {
                 word.set_field(field, value);
             }
@@ -641,7 +657,9 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let a = app.clone();
         let kc = gtk::EventControllerKey::new();
         kc.connect_key_pressed(move |_, key, _, state| {
-            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            // Command stands for Ctrl on a Mac.
+            let ctrl = state
+                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let enter = key == gdk::Key::Return || key == gdk::Key::KP_Enter;
@@ -733,7 +751,9 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                 return glib::Propagation::Proceed;
             }
             let enter = key == gdk::Key::Return || key == gdk::Key::KP_Enter;
-            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            // Command stands for Ctrl on a Mac.
+            let ctrl = state
+                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
             // The keys a Notion toggle list answers to. Ctrl+Enter opens and
@@ -820,7 +840,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let a = app.clone();
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(move |_, key, _, state| {
-            if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+            if !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK) {
                 return glib::Propagation::Proceed;
             }
             match key {
@@ -1013,21 +1033,21 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let w = window.clone();
         move || w.close()
     });
-    gapp.set_accels_for_action("win.save", &["<Primary>s"]);
-    gapp.set_accels_for_action("win.toggle-sidebar", &["<Primary>backslash"]);
-    gapp.set_accels_for_action("win.new-outline", &["<Primary>n"]);
+    gapp.set_accels_for_action("win.save", &["<Primary>s", "<Meta>s"]);
+    gapp.set_accels_for_action("win.toggle-sidebar", &["<Primary>backslash", "<Meta>backslash"]);
+    gapp.set_accels_for_action("win.new-outline", &["<Primary>n", "<Meta>n"]);
     // Ctrl+I, not Ctrl+Shift+N: a two-modifier accelerator never fires here,
     // the same reason redo had to be handled by hand.
-    gapp.set_accels_for_action("win.new-interlinear", &["<Primary>i"]);
-    gapp.set_accels_for_action("win.export-pdf", &["<Primary>p"]);
-    gapp.set_accels_for_action("win.open-outline", &["<Primary>o"]);
-    gapp.set_accels_for_action("win.close", &["<Primary>w", "<Primary>q"]);
-    gapp.set_accels_for_action("win.undo", &["<Primary>z"]);
+    gapp.set_accels_for_action("win.new-interlinear", &["<Primary>i", "<Meta>i"]);
+    gapp.set_accels_for_action("win.export-pdf", &["<Primary>p", "<Meta>p"]);
+    gapp.set_accels_for_action("win.open-outline", &["<Primary>o", "<Meta>o"]);
+    gapp.set_accels_for_action("win.close", &["<Primary>w", "<Primary>q", "<Meta>w", "<Meta>q"]);
+    gapp.set_accels_for_action("win.undo", &["<Primary>z", "<Meta>z"]);
     // Both spellings: with Shift held the keyval is uppercase, and matching
     // only the lower-case form silently never fires.
     gapp.set_accels_for_action(
         "win.redo",
-        &["<Primary><Shift>z", "<Primary><Shift>Z", "<Primary>y"],
+        &["<Primary><Shift>z", "<Primary><Shift>Z", "<Primary>y", "<Meta><Shift>z", "<Meta><Shift>Z", "<Meta>y"],
     );
 
     // Styling keeps up with typing; re-parsing and saving run slower.
@@ -2270,6 +2290,10 @@ impl App {
             self.canvas.undo();
             return;
         }
+        if self.sheet.borrow().is_some() {
+            self.step_sheet(true);
+            return;
+        }
         if !self.buffer.can_undo() {
             return;
         }
@@ -2277,9 +2301,45 @@ impl App {
         self.after_history_change();
     }
 
+    /// Remember the sheet before a change to it. `what` names the thing
+    /// being changed where it changes a keystroke at a time.
+    fn sheet_checkpoint(&self, what: Option<&str>) {
+        if let Some(sheet) = self.sheet.borrow().as_ref() {
+            self.sheet_history.borrow_mut().checkpoint(sheet, what);
+        }
+    }
+
+    /// Take the last change to the sheet back, or put it back.
+    fn step_sheet(&self, back: bool) {
+        let then = {
+            let held = self.sheet.borrow();
+            let Some(now) = held.as_ref() else { return };
+            let mut history = self.sheet_history.borrow_mut();
+            if back { history.undo(now) } else { history.redo(now) }
+        };
+        let Some(then) = then else { return };
+        // Whichever view of the sheet is showing is shown again, at the
+        // word it was on.
+        if self.step_btn.is_active() {
+            self.stepper.show(&then, self.stepper.current());
+        } else {
+            let at = self.grid.focused();
+            self.grid.show(&then);
+            if let Some(at) = at {
+                self.grid.focus_word(at);
+            }
+        }
+        *self.sheet.borrow_mut() = Some(then);
+        self.dirty_doc.set(true);
+    }
+
     fn redo(&self) {
         if self.canvas.is_open() {
             self.canvas.redo();
+            return;
+        }
+        if self.sheet.borrow().is_some() {
+            self.step_sheet(false);
             return;
         }
         if !self.buffer.can_redo() {
@@ -3583,6 +3643,7 @@ impl App {
             move || {
                 let names: Vec<String> =
                     entry.text().split(',').map(|s| s.trim().to_string()).collect();
+                me.sheet_checkpoint(None);
                 {
                     let mut held = me.sheet.borrow_mut();
                     let Some(sheet) = held.as_mut() else { return };
@@ -3839,6 +3900,7 @@ impl App {
     /// Take a word out of the sheet. Pasted passages carry verse numbers and
     /// footnote marks, and they are not words.
     fn remove_word(self: &Rc<Self>, id: &str) {
+        self.sheet_checkpoint(None);
         let removed = {
             let mut held = self.sheet.borrow_mut();
             let Some(sheet) = held.as_mut() else { return };
@@ -3865,6 +3927,7 @@ impl App {
                 return;
             }
             let Some(word) = restored.borrow_mut().take() else { return };
+            me.sheet_checkpoint(None);
             {
                 let mut held = me.sheet.borrow_mut();
                 let Some(sheet) = held.as_mut() else { return };
@@ -3890,6 +3953,7 @@ impl App {
     }
 
     fn apply_word_edit(&self, id: &str, text: &str, entries: &[(String, gtk::Entry)]) {
+        self.sheet_checkpoint(None);
         {
             let mut held = self.sheet.borrow_mut();
             let Some(sheet) = held.as_mut() else { return };
@@ -5135,6 +5199,7 @@ impl App {
 
         self.canvas.clear();
         *self.sheet.borrow_mut() = None;
+        self.sheet_history.borrow_mut().clear();
         self.step_btn.set_active(false);
         self.step_btn.set_visible(true);
         self.grid.show(&sheet);

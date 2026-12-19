@@ -254,6 +254,17 @@ When that happens you are asked which version wins, and the one you set aside is
 written to `~/.local/state/omaverse/conflicts/` rather than discarded. If the
 file changes while you have no unsaved edits, it just reloads.
 
+### Undo and redo
+
+`Ctrl+Z` takes the last change back and `Ctrl+Shift+Z` (or `Ctrl+Y`) puts it
+back, and the two arrows at the left of the header bar do the same. They work in
+whichever view is showing: an outline's text and structure, a sheet's words and
+what is written under them, and a diagram's strokes and words. In a sheet, what
+is typed or chosen in one field of one word is one step. A file's history lasts
+while it is open.
+
+On a Mac, `Cmd` does what `Ctrl` does here and for the other shortcuts.
+
 ### Interlinears
 
 `Ctrl+I`, or **New interlinear** in the + menu. Name the passage, choose Hebrew

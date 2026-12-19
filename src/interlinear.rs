@@ -319,6 +319,67 @@ pub fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
+/// How many steps back a sheet remembers.
+const HISTORY: usize = 60;
+
+/// The sheet as it was, either side of now, so that a change can be taken
+/// back and put back.
+#[derive(Default)]
+pub struct History {
+    past: Vec<Interlinear>,
+    future: Vec<Interlinear>,
+    /// What the last change was a change to. A field typed into is one
+    /// change however many letters went in, so further changes to the same
+    /// thing are not remembered one by one.
+    last: Option<String>,
+}
+
+impl History {
+    /// Remember the sheet as it stands, before it is changed. `what` names
+    /// the thing about to be changed where changes to it come one keystroke
+    /// at a time.
+    pub fn checkpoint(&mut self, now: &Interlinear, what: Option<&str>) {
+        if what.is_some() && self.last.as_deref() == what {
+            return;
+        }
+        self.last = what.map(str::to_string);
+        // Nothing came of the last thing remembered: no need for it twice.
+        if self.past.last() == Some(now) {
+            return;
+        }
+        self.past.push(now.clone());
+        if self.past.len() > HISTORY {
+            self.past.remove(0);
+        }
+        // A new change is a new branch: what was undone cannot be redone.
+        self.future.clear();
+    }
+
+    /// The sheet one step back, given the sheet as it is now.
+    pub fn undo(&mut self, now: &Interlinear) -> Option<Interlinear> {
+        self.last = None;
+        // Steps that changed nothing are passed over.
+        while self.past.last() == Some(now) {
+            self.past.pop();
+        }
+        let then = self.past.pop()?;
+        self.future.push(now.clone());
+        Some(then)
+    }
+
+    /// The sheet one step forward again.
+    pub fn redo(&mut self, now: &Interlinear) -> Option<Interlinear> {
+        self.last = None;
+        let then = self.future.pop()?;
+        self.past.push(now.clone());
+        Some(then)
+    }
+
+    pub fn clear(&mut self) {
+        *self = History::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,4 +655,61 @@ text = "beta"
         assert_eq!(sheet.word("w1").unwrap().gloss.as_deref(), Some("first"));
         assert_eq!(sheet.word("w2").unwrap().gloss, None);
     }
+    #[test]
+    fn a_change_is_taken_back_and_put_back() {
+        let mut sheet = Interlinear::new("Jude 4", Language::Greek);
+        sheet.words.push(Word::new("w1", "alpha"));
+        let mut history = History::default();
+
+        history.checkpoint(&sheet, None);
+        sheet.words[0].set_field("gloss", "first");
+        history.checkpoint(&sheet, None);
+        sheet.words[0].set_field("gloss", "second");
+
+        let back = history.undo(&sheet).unwrap();
+        assert_eq!(back.words[0].field("gloss"), Some("first"));
+        let further = history.undo(&back).unwrap();
+        assert_eq!(further.words[0].field("gloss"), None);
+        assert!(history.undo(&further).is_none(), "nothing before the beginning");
+
+        let forward = history.redo(&further).unwrap();
+        assert_eq!(forward.words[0].field("gloss"), Some("first"));
+        // A new change after going back leaves nothing to go forward to.
+        history.checkpoint(&forward, None);
+        assert!(history.redo(&forward).is_none());
+    }
+
+    #[test]
+    fn typing_in_one_field_is_one_step() {
+        let mut sheet = Interlinear::new("Jude 4", Language::Greek);
+        sheet.words.push(Word::new("w1", "alpha"));
+        let mut history = History::default();
+        for typed in ["b", "be", "beg", "begin"] {
+            history.checkpoint(&sheet, Some("w1 gloss"));
+            sheet.words[0].set_field("gloss", typed);
+        }
+        history.checkpoint(&sheet, Some("w1 parse"));
+        sheet.words[0].set_field("parse", "noun");
+
+        let back = history.undo(&sheet).unwrap();
+        assert_eq!(back.words[0].field("parse"), None);
+        assert_eq!(back.words[0].field("gloss"), Some("begin"));
+        let back = history.undo(&back).unwrap();
+        assert_eq!(back.words[0].field("gloss"), None, "the whole word typed goes at once");
+    }
+
+    #[test]
+    fn a_step_that_changed_nothing_is_not_a_step() {
+        let mut sheet = Interlinear::new("Jude 4", Language::Greek);
+        sheet.words.push(Word::new("w1", "alpha"));
+        let mut history = History::default();
+        history.checkpoint(&sheet, None);
+        sheet.words[0].set_field("gloss", "first");
+        // Closed without changing anything, twice.
+        history.checkpoint(&sheet, None);
+        history.checkpoint(&sheet, None);
+        let back = history.undo(&sheet).unwrap();
+        assert_eq!(back.words[0].field("gloss"), None);
+    }
+
 }
