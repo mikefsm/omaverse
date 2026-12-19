@@ -247,6 +247,10 @@ struct Fold {
 pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     load_css();
     let themed = install_theme();
+    LIGHT.store(
+        state::load_window_state().light.unwrap_or(false),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     apply_theme(&themed);
     // Switching omarchy theme rewrites the palette; notice it and restyle.
     {
@@ -537,6 +541,12 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     beside_btn.set_visible(false);
     header.pack_end(&beside_btn);
 
+    // Light, for a bright room or a projector, whatever the desktop wears.
+    let light_btn = gtk::ToggleButton::new();
+    light_btn.set_icon_name("weather-clear-symbolic");
+    light_btn.set_tooltip_text(Some("Light"));
+    light_btn.set_active(LIGHT.load(std::sync::atomic::Ordering::Relaxed));
+
     let related_btn = gtk::Button::with_label("Related");
     related_btn.set_tooltip_text(Some("What else covers this passage (Ctrl+R)"));
     related_btn.set_visible(false);
@@ -554,6 +564,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         .menu_model(&doc_menu)
         .build();
     header.pack_end(&doc_btn);
+    header.pack_end(&light_btn);
 
     let shell = adw::ToolbarView::new();
     shell.add_top_bar(&header);
@@ -722,6 +733,14 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         // The column is kept in the middle of whatever room there is.
         let a = app.clone();
         app.doc_scroll.hadjustment().connect_page_size_notify(move |_| a.fit_column());
+        let a = app.clone();
+        let themed = themed.clone();
+        light_btn.connect_toggled(move |button| {
+            LIGHT.store(button.is_active(), std::sync::atomic::Ordering::Relaxed);
+            apply_theme(&themed);
+            a.save_window_state();
+            a.queue_gutter();
+        });
         let a = app.clone();
         app.beside_btn.connect_toggled(move |_| {
             a.show_beside();
@@ -1433,8 +1452,22 @@ fn install_theme() -> gtk::CssProvider {
     provider
 }
 
+/// Set while the program is kept light, whatever the desktop's theme is.
+static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn apply_theme(provider: &gtk::CssProvider) {
-    let Some(palette) = theme::Palette::load() else { return };
+    // Light is libadwaita's own light, with none of a theme's colours: a
+    // dark theme's palette has nothing to say about a light page.
+    if LIGHT.load(std::sync::atomic::Ordering::Relaxed) {
+        provider.load_from_string("");
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceLight);
+        return;
+    }
+    let Some(palette) = theme::Palette::load() else {
+        provider.load_from_string("");
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
+        return;
+    };
     provider.load_from_string(&palette.css());
     // Follow the theme's own light/dark rather than the desktop's preference,
     // which can disagree with the palette that is actually loaded.
@@ -6461,6 +6494,7 @@ kept, so neither is lost.",
             recent: self.recent.borrow().clone(),
             write_size: Some(self.write_size.get()),
             beside_open: Some(self.beside_btn.is_active()),
+            light: Some(LIGHT.load(std::sync::atomic::Ordering::Relaxed)),
             beside_choice: Some(self.beside_choice.borrow().clone()).filter(|c| !c.is_empty()),
         });
     }

@@ -42,6 +42,9 @@ pub struct WindowState {
     pub beside_open: Option<bool>,
     #[serde(default)]
     pub beside_choice: Option<String>,
+    /// Whether the program is kept light, whatever the desktop's theme.
+    #[serde(default)]
+    pub light: Option<bool>,
 }
 
 /// Cap on remembered recent files.

@@ -452,6 +452,10 @@ no restart.
 Typography is deliberately left alone: the serif body and the outline keep
 their faces and sizes and simply inherit the themed foreground.
 
+The sun at the right of the header keeps the program **light**, whatever the
+desktop's theme: for a bright room, or a page to be read off a projector.
+Pressed again, it goes back to the theme. It is remembered.
+
 ### Writing a sermon
 
 A passage's `Sermon.md` does not open as an outline. It opens as a page to
