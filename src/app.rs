@@ -58,6 +58,7 @@ button.oma-step-near:hover { opacity: 0.7; }
 .oma-step-ask { font-size: 8.5pt; opacity: 0.6; }
 button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
+.oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 5px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
 .oma-zoom { background: @window_bg_color; border-radius: 8px; opacity: 0.92; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }
@@ -132,6 +133,8 @@ pub struct App {
     to_diagram: gtk::Button,
     /// Shown whenever a document is open.
     related_btn: gtk::Button,
+    /// What is recorded about the sermon that is open, above its text.
+    details_bar: gtk::Button,
     /// Shown only for a diagram that remembers its sheet.
     to_sheet: gtk::Button,
     /// Shown only while an interlinear is open.
@@ -271,11 +274,28 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     // so they can sit right beside each title without being part of the file.
     let doc_overlay = gtk::Overlay::new();
     doc_overlay.set_child(Some(&doc_scroll));
+    doc_overlay.set_vexpand(true);
+    // Above a sermon, what is recorded about it: its series, when and where
+    // it was preached, its tags. They are kept with the passage, not in the
+    // manuscript, so this is where they are seen while writing; clicking
+    // changes them.
+    let details_bar = gtk::Button::new();
+    details_bar.add_css_class("flat");
+    details_bar.add_css_class("oma-details");
+    details_bar.set_tooltip_text(Some("Sermon details — click to change them"));
+    let details_text = gtk::Label::new(None);
+    details_text.set_xalign(0.0);
+    details_text.set_wrap(true);
+    details_bar.set_child(Some(&details_text));
+    details_bar.set_visible(false);
+    let doc_side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    doc_side.append(&details_bar);
+    doc_side.append(&doc_overlay);
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&outline_scroll)
-        .end_child(&doc_overlay)
+        .end_child(&doc_side)
         .resize_start_child(false)
         .shrink_start_child(false)
         .shrink_end_child(false)
@@ -458,6 +478,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         toasts: toasts.clone(),
         to_diagram: to_diagram.clone(),
         related_btn: related_btn.clone(),
+        details_bar: details_bar.clone(),
         to_sheet: to_sheet.clone(),
         rows_btn: rows_btn.clone(),
         step_btn: step_btn.clone(),
@@ -941,6 +962,15 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let a = app.clone();
         move |dir| a.create_piece(&dir, Piece::Sermon)
     });
+    {
+        let a = app.clone();
+        details_bar.connect_clicked(move |_| {
+            let dir = a.path.borrow().as_deref().and_then(passage::folder_of);
+            if let Some(dir) = dir {
+                a.sermon_details(&dir);
+            }
+        });
+    }
     add_path_action(&window, "passage-details", {
         let a = app.clone();
         move |dir| a.sermon_details(&dir)
@@ -2948,6 +2978,7 @@ impl App {
         self.step_btn.set_visible(false);
         self.related_btn.set_visible(true);
         *self.path.borrow_mut() = Some(path.clone());
+        self.sync_details_bar();
         *self.dstate.borrow_mut() = state::load_doc_state(path);
         *self.selected.borrow_mut() = None;
         self.set_text(&src);
@@ -4276,6 +4307,27 @@ impl App {
 
     /// What is known about the sermon on a passage: its series, what to find
     /// it by, and each time it was or will be preached.
+    /// Say above a sermon what is recorded about it, as it now stands.
+    fn sync_details_bar(&self) {
+        let sermon = self
+            .path
+            .borrow()
+            .as_ref()
+            .filter(|p| p.file_name().is_some_and(|n| n == "Sermon.md"))
+            .and_then(|p| passage::folder_of(p))
+            .and_then(|dir| Passage::load(&dir));
+        self.details_bar.set_visible(sermon.is_some());
+        let Some(sermon) = sermon else { return };
+        let said = sermon.details();
+        if let Some(label) = self.details_bar.child().and_downcast::<gtk::Label>() {
+            label.set_text(if said.is_empty() {
+                "No series, dates or tags yet — click to add them"
+            } else {
+                &said
+            });
+        }
+    }
+
     fn sermon_details(self: &Rc<Self>, dir: &Path) {
         let Some(found) = Passage::load(dir) else { return };
 
@@ -4351,7 +4403,69 @@ impl App {
                 let remove = gtk::Button::from_icon_name("list-remove-symbolic");
                 remove.set_tooltip_text(Some("Remove this date"));
                 remove.add_css_class("flat");
+                // The day can be picked as well as typed. The calendar opens
+                // on the day already there.
+                let calendar = gtk::Calendar::new();
+                let pick = gtk::Popover::new();
+                pick.set_child(Some(&calendar));
+                let picker = gtk::MenuButton::builder()
+                    .icon_name("x-office-calendar-symbolic")
+                    .tooltip_text("Pick the day from a calendar")
+                    .popover(&pick)
+                    .build();
+                picker.add_css_class("flat");
+                // Whether the calendar is being set rather than clicked:
+                // opening it on a day selects that day, and turning to
+                // another month may select one too, and neither is a choice.
+                let setting = Rc::new(Cell::new(false));
+                {
+                    let (calendar, date) = (calendar.clone(), date.clone());
+                    let setting = setting.clone();
+                    pick.connect_show(move |_| {
+                        let day = passage::read_date(&date.text()).and_then(|d| {
+                            let mut parts = d.split('-').map(|n| n.parse::<i32>().ok());
+                            let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+                            glib::DateTime::from_local(y, m, d, 12, 0, 0.0).ok()
+                        });
+                        setting.set(true);
+                        if let Some(day) = day.or_else(|| glib::DateTime::now_local().ok()) {
+                            calendar.select_day(&day);
+                        }
+                        setting.set(false);
+                    });
+                }
+                // Turning the page says so, whether or not it also selects
+                // a day, and whichever of the two is said first.
+                let turned = {
+                    let setting = setting.clone();
+                    move |_: &gtk::Calendar| {
+                        setting.set(true);
+                        let setting = setting.clone();
+                        glib::idle_add_local_once(move || setting.set(false));
+                    }
+                };
+                calendar.connect_next_month(turned.clone());
+                calendar.connect_prev_month(turned.clone());
+                calendar.connect_next_year(turned.clone());
+                calendar.connect_prev_year(turned);
+                {
+                    let (date, pick) = (date.clone(), pick.clone());
+                    calendar.connect_day_selected(move |calendar| {
+                        if setting.get() {
+                            return;
+                        }
+                        let day = calendar.date();
+                        date.set_text(&format!(
+                            "{:04}-{:02}-{:02}",
+                            day.year(),
+                            day.month(),
+                            day.day_of_month()
+                        ));
+                        pick.popdown();
+                    });
+                }
                 line.append(&date);
+                line.append(&picker);
                 line.append(&at);
                 line.append(&remove);
                 times.append(&line);
@@ -4431,7 +4545,10 @@ impl App {
                 .collect();
             current.set_details(&series.text(), passage::read_tags(&tags.text()), preached);
             match current.save(&dir) {
-                Ok(()) => me.refresh_library(),
+                Ok(()) => {
+                    me.refresh_library();
+                    me.sync_details_bar();
+                }
                 Err(e) => {
                     eprintln!("omaverse: could not save {}: {e}", dir.display());
                     me.toasts

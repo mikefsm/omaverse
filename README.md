@@ -137,9 +137,12 @@ what that is; it can be put back from the file manager.
 `passage.toml` is what makes a folder a passage. It says which verses these are
 and what they are called, and it is where what is known about the sermon is
 kept: its series, any tags, and each date and place it was or will be preached.
-**Sermon details…**, on a passage's + or its right-click menu, edits them; they
-show when the pointer rests on the passage, and the Library's search finds a
-sermon by any of them. **Related** finds a passage's pieces from
+**Sermon details…**, on a passage's + or its right-click menu, edits them, and a
+date can be typed or picked from a calendar. They are kept with the passage, not
+written into the manuscript, so with the sermon open they are shown in a line
+above its text, which follows every change to them and opens them when clicked.
+They also show when the pointer rests on the passage, and the Library's search
+finds a sermon by any of them. **Related** finds a passage's pieces from
 any section of the outline that covers the same verses.
 
 What comes next is in `ROADMAP.md`.
