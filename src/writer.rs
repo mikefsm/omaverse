@@ -501,7 +501,8 @@ pub fn link(text: &str, start: usize, end: usize) -> Edit {
     Edit { from: start, to: end, text: format!("[{selected}](url)"), select: (url, url + 3) }
 }
 
-/// How many words there are, the frontmatter not among them.
+/// How many words there are to be said: the frontmatter is not among
+/// them, and neither are the headings, which are the page's signposts.
 pub fn word_count(text: &str) -> usize {
     let mut in_front = text.lines().next().is_some_and(|l| l.trim_end() == "---");
     let mut count = 0;
@@ -510,6 +511,10 @@ pub fn word_count(text: &str) -> usize {
             if n > 0 && line.trim_end() == "---" {
                 in_front = false;
             }
+            continue;
+        }
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && line.chars().nth(hashes).is_none_or(char::is_whitespace) {
             continue;
         }
         count += line.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count();
@@ -788,7 +793,8 @@ mod tests {
 
     #[test]
     fn words_are_counted_without_the_frontmatter() {
-        assert_eq!(word_count("---\ntitle: A Sermon\n---\n\n# Opening\n\nIn the beginning — God."), 5);
+        assert_eq!(word_count("---\ntitle: A Sermon\n---\n\n# Opening\n\nIn the beginning — God.\n\n## Two more\n"), 4);
+        assert_eq!(word_count("#hashtag is said\n# Not said"), 3);
         assert_eq!(word_count(""), 0);
         assert_eq!(word_count("- one\n- two ** --"), 2);
     }

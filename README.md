@@ -474,7 +474,9 @@ passage was worked.
 
 The file is shown as it is written. A heading keeps its `#`, greyed back, and
 is set bold; a list keeps its bullets; emphasis is drawn, and its markers go
-out of sight until the caret comes to them. The word count is in the corner.
+out of sight until the caret comes to them. The word count is at the
+bottom right of the page: the words to be said, headings and frontmatter left
+out.
 
 | Key | Does |
 | --- | --- |

@@ -82,7 +82,7 @@ button.oma-step-near:hover { opacity: 0.7; }
 button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 5px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
-.oma-wordcount { font-family: 'IBM Plex Mono', monospace; font-size: 8.5pt; opacity: 0.55; }
+.oma-wordcount { font-family: 'IBM Plex Mono', monospace; font-size: 10.5pt; padding: 3px 10px; border-radius: 8px; background-color: alpha(@window_bg_color, 0.85); color: alpha(@window_fg_color, 0.8); }
 .oma-beside { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
 .oma-home-title { font-size: 26pt; font-weight: 800; }
 .oma-read-heading { font-weight: 700; opacity: 0.7; }
