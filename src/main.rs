@@ -9,12 +9,14 @@ mod library;
 mod model;
 mod nodeobj;
 mod parse;
+mod parsing;
 mod passage;
 mod source;
 mod pdfout;
 mod reference;
 mod spell;
 mod state;
+mod stepper;
 mod wordgrid;
 mod theme;
 

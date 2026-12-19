@@ -86,6 +86,8 @@ pub struct Canvas {
     resync: gtk::Button,
     /// Live only while something held is selected, so it says what is attached.
     detach: gtk::Button,
+    /// Says how far in the canvas is zoomed, and puts it back to actual size.
+    zoom_one: gtk::Button,
 }
 
 impl Canvas {
@@ -167,34 +169,33 @@ impl Canvas {
         delete.set_tooltip_text(Some("Remove what is selected (Delete)"));
         palette.append(&delete);
 
-        // One slot in the palette rather than three: the row is already full,
-        // and zoom is reached occasionally rather than per stroke.
+        // Zoom sits over the corner of the canvas, where it is seen: in the
+        // palette it had to hide behind a button, and was not found.
         let zoom_out = gtk::Button::from_icon_name("zoom-out-symbolic");
-        zoom_out.set_tooltip_text(Some("Zoom out (Ctrl+-)"));
+        zoom_out.set_tooltip_text(Some("Zoom out (Ctrl+-, or pinch)"));
         let zoom_fit = gtk::Button::from_icon_name("zoom-fit-best-symbolic");
         zoom_fit.set_tooltip_text(Some("Fit the whole diagram (Ctrl+9)"));
         let zoom_in = gtk::Button::from_icon_name("zoom-in-symbolic");
-        zoom_in.set_tooltip_text(Some("Zoom in (Ctrl++)"));
+        zoom_in.set_tooltip_text(Some("Zoom in (Ctrl++, or pinch)"));
         let zoom_one = gtk::Button::with_label("100%");
         zoom_one.set_tooltip_text(Some("Actual size (Ctrl+0)"));
+        zoom_one.set_width_request(64);
 
-        let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        zoom_row.set_margin_top(6);
-        zoom_row.set_margin_bottom(6);
-        zoom_row.set_margin_start(6);
-        zoom_row.set_margin_end(6);
+        let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        zoom_row.add_css_class("linked");
+        zoom_row.add_css_class("oma-zoom");
+        zoom_row.set_halign(gtk::Align::End);
+        zoom_row.set_valign(gtk::Align::End);
+        zoom_row.set_margin_end(18);
+        zoom_row.set_margin_bottom(18);
         zoom_row.append(&zoom_out);
         zoom_row.append(&zoom_one);
         zoom_row.append(&zoom_in);
         zoom_row.append(&zoom_fit);
-        let zoom_pop = gtk::Popover::new();
-        zoom_pop.set_child(Some(&zoom_row));
-        let zoom_btn = gtk::MenuButton::builder()
-            .icon_name("zoom-fit-best-symbolic")
-            .tooltip_text("Zoom")
-            .popover(&zoom_pop)
-            .build();
-        palette.append(&zoom_btn);
+        let over = gtk::Overlay::new();
+        over.set_child(Some(&scroller));
+        over.add_overlay(&zoom_row);
+        over.set_vexpand(true);
 
         let resync = gtk::Button::from_icon_name("view-refresh-symbolic");
         resync.set_tooltip_text(Some(
@@ -243,7 +244,7 @@ impl Canvas {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&palette_scroll);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        root.append(&scroller);
+        root.append(&over);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(&bank_scroll);
 
@@ -263,6 +264,7 @@ impl Canvas {
             scroller: scroller.clone(),
             resync: resync.clone(),
             detach: detach.clone(),
+            zoom_one: zoom_one.clone(),
         };
 
         canvas.wire_drawing();
@@ -318,6 +320,7 @@ impl Canvas {
             zoom: self.zoom.clone(),
             scroller: self.scroller.clone(),
             detach: self.detach.clone(),
+            zoom_one: self.zoom_one.clone(),
         }
     }
 
@@ -536,6 +539,92 @@ impl Canvas {
             ));
             true
         });
+
+        // Two fingers pinched on a trackpad zoom, as they do everywhere.
+        let pinch = gtk::GestureZoom::new();
+        let began = Rc::new(Cell::new(1.0));
+        {
+            let (c, began) = (self.handle(), began.clone());
+            pinch.connect_begin(move |_, _| began.set(c.zoom.get()));
+        }
+        {
+            let c = self.handle();
+            pinch.connect_scale_changed(move |_, scale| c.set_zoom(began.get() * scale));
+        }
+        self.scroller.add_controller(pinch);
+
+        // So does the wheel with Ctrl held, or Command on a Mac.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let c = self.handle();
+        wheel.connect_scroll(move |w, _, dy| {
+            let held = w.current_event_state();
+            if !held.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            c.set_zoom(c.zoom.get() * (1.0 - dy * 0.08).clamp(0.5, 1.5));
+            glib::Propagation::Stop
+        });
+        self.scroller.add_controller(wheel);
+
+        // The other button on a stroke or a word says what can be done to
+        // it, so letting go of something does not depend on knowing a key.
+        let menu = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let c = self.handle();
+        menu.connect_pressed(move |g, _, x, y| {
+            let (px, py) = c.at(x, y);
+            let sel = match c.pick(px, py) {
+                Drag::MoveLabel { id, .. } => Sel::Label(id),
+                Drag::MoveLine { id, .. } | Drag::MoveEnd { id, .. } => Sel::Line(id),
+                Drag::None => return,
+            };
+            g.set_state(gtk::EventSequenceState::Claimed);
+            let held = match &sel {
+                Sel::Line(id) | Sel::Label(id) => {
+                    c.doc.borrow().as_ref().is_some_and(|d| d.is_held(id))
+                }
+            };
+            *c.sel.borrow_mut() = Some(sel);
+            c.sync_detach();
+            c.area.queue_draw();
+
+            let pop = gtk::Popover::new();
+            pop.set_parent(&c.area);
+            pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            pop.add_css_class("menu");
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let detach = gtk::Button::with_label(if held { "Detach" } else { "Detach — not attached" });
+            detach.set_sensitive(held);
+            let remove = gtk::Button::with_label("Remove");
+            for b in [&detach, &remove] {
+                b.add_css_class("flat");
+                if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+                    l.set_xalign(0.0);
+                }
+                column.append(b);
+            }
+            pop.set_child(Some(&column));
+            {
+                let (c, pop) = (c.clone(), pop.clone());
+                detach.connect_clicked(move |_| {
+                    pop.popdown();
+                    c.detach_selected();
+                });
+            }
+            {
+                let (c, pop) = (c.clone(), pop.clone());
+                remove.connect_clicked(move |_| {
+                    pop.popdown();
+                    c.delete_selected();
+                });
+            }
+            pop.connect_closed(|p| {
+                let p = p.clone();
+                glib::idle_add_local_once(move || p.unparent());
+            });
+            pop.popup();
+        });
+        self.area.add_controller(menu);
 
         let gesture = gtk::GestureDrag::new();
         let c = self.handle();
@@ -769,6 +858,7 @@ struct Handle {
     zoom: Rc<Cell<f64>>,
     scroller: gtk::ScrolledWindow,
     detach: gtk::Button,
+    zoom_one: gtk::Button,
 }
 
 impl Handle {
@@ -825,6 +915,7 @@ impl Handle {
             return;
         }
         self.zoom.set(scale);
+        self.zoom_one.set_label(&format!("{}%", (scale * 100.0).round() as i32));
         self.area.set_content_width((WIDTH as f64 * scale) as i32);
         self.area.set_content_height((HEIGHT as f64 * scale) as i32);
         self.area.queue_draw();

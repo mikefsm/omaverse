@@ -266,6 +266,28 @@ Each word is a column with its annotations beneath it, and Hebrew lays out right
 to left. Sheets are `.toml` beside the outlines, and the file extension is what
 says which is which.
 
+#### Word by word
+
+A sheet sets the passage as a printed interlinear does: the words running on
+line after line, each with what you have written about it close beneath. That is
+for reading. For working a passage out, press **Word by word**: one word is
+shown, large, with the word before and the word after faint either side of it.
+
+Under it are its gloss, its parsing and its dictionary form. The parsing is
+chosen, not typed: pick a part of speech and you are asked what that part of
+speech has — a noun its case, number and gender; a Greek verb its tense, voice
+and mood, and then a person and number, or for a participle a case, number and
+gender; a Hebrew verb its stem and form. What you choose is written out as you
+go (`verb aor act ind 3sg`, `qal perfect 3ms`), and the box can still be typed in
+for anything the choices do not reach. **+ Another part** keeps what is chosen
+and starts on another part of the same word, for a prefix or a suffix.
+
+Where the sheet was filled in from a text, the eye beside a field shows the
+answer. `Enter` or **Next** goes on to the next word, `Page Up` and `Page Down`
+move either way, and **Next unfinished** skips to the next word still lacking a
+gloss or a parsing. Everything is kept as it is entered. Press **Word by word**
+again to go back to the whole passage.
+
 #### Filling a sheet from the text
 
 A new interlinear does not have to be pasted. Give it a passage and a language
@@ -321,6 +343,11 @@ up to date — a diagram made before this was added needs that once.
 
 A stroke is moved by its middle and resized by either end. A stroke put down
 against another takes hold of it and moves with it afterwards.
+
+Click a stroke or a word with the other mouse button (two fingers on a
+trackpad) for **Detach**, which lets go of whatever it is attached to and leaves
+it where it is, and **Remove**. Zoom is in the corner of the canvas; pinching, or
+the wheel with `Ctrl` or `Cmd` held, zooms too.
 
 | While dragging | |
 |---|---|

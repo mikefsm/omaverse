@@ -1,0 +1,493 @@
+//! Working through a passage a word at a time.
+//!
+//! The sheet shows the whole passage, which is the wrong thing to look at while
+//! parsing: one word is being worked out, and eight hundred are on screen. Here
+//! there is one word, large, with its neighbours faint either side so it is
+//! still a word in a sentence, and beneath it what is to be said of it.
+//!
+//! The parsing is chosen rather than typed. A part of speech is picked, and
+//! then what that part of speech has is asked for; `parsing` knows what
+//! follows from what. What is chosen is written into the parsing as it goes,
+//! and the parsing can still be typed into, for whatever the choices do not
+//! reach.
+
+use crate::interlinear::{Interlinear, Language, Word};
+use crate::parsing::{self, Picks};
+use gtk4 as gtk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// Called with a word's id, a field's name, and what the field now says.
+type OnChange = RefCell<Option<Box<dyn Fn(&str, &str, &str)>>>;
+
+pub struct Stepper {
+    pub root: gtk::ScrolledWindow,
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    words: RefCell<Vec<Word>>,
+    language: Cell<Language>,
+    rows: RefCell<Vec<String>>,
+    at: Cell<usize>,
+
+    place: gtk::Label,
+    bar: gtk::ProgressBar,
+    context: gtk::CenterBox,
+    before: gtk::Button,
+    now: gtk::Label,
+    after: gtk::Button,
+    /// The fields of the word in hand, made again for each word.
+    fields: gtk::Box,
+    previous: gtk::Button,
+    next: gtk::Button,
+
+    /// The parts of the parsing already settled -- a prefix, say -- and the
+    /// answers given for the part being worked on.
+    earlier: RefCell<Vec<String>>,
+    picks: RefCell<Picks>,
+    parse: RefCell<Option<gtk::Entry>>,
+    chips: gtk::Box,
+    /// Set while the parsing is being written from the choices, so that
+    /// writing it is not taken for typing.
+    writing: Cell<bool>,
+    on_change: OnChange,
+}
+
+impl Stepper {
+    pub fn new() -> Stepper {
+        let place = gtk::Label::new(None);
+        place.add_css_class("dim-label");
+        let bar = gtk::ProgressBar::new();
+
+        let before = gtk::Button::new();
+        let after = gtk::Button::new();
+        for near in [&before, &after] {
+            near.add_css_class("flat");
+            near.add_css_class("oma-step-near");
+            near.set_valign(gtk::Align::Center);
+            near.set_hexpand(true);
+        }
+        before.set_halign(gtk::Align::End);
+        after.set_halign(gtk::Align::Start);
+        before.set_tooltip_text(Some("The word before (Page Up)"));
+        after.set_tooltip_text(Some("The word after (Page Down)"));
+        let now = gtk::Label::new(None);
+        now.add_css_class("oma-step-word");
+        now.set_selectable(true);
+        // The word in hand is in the middle whatever is either side of it.
+        let context = gtk::CenterBox::new();
+        context.set_margin_top(18);
+        context.set_margin_bottom(14);
+        before.set_margin_end(28);
+        after.set_margin_start(28);
+        context.set_start_widget(Some(&before));
+        context.set_center_widget(Some(&now));
+        context.set_end_widget(Some(&after));
+
+        let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let chips = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+        let previous = gtk::Button::with_label("Previous");
+        let unfinished = gtk::Button::with_label("Next unfinished");
+        unfinished.set_tooltip_text(Some("The next word with no gloss or no parsing"));
+        let next = gtk::Button::with_label("Next");
+        next.add_css_class("suggested-action");
+        next.set_tooltip_text(Some("The word after (Enter)"));
+        let steps = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        steps.set_margin_top(14);
+        steps.append(&previous);
+        let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        gap.set_hexpand(true);
+        steps.append(&gap);
+        steps.append(&unfinished);
+        steps.append(&next);
+
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.set_margin_top(18);
+        column.set_margin_bottom(32);
+        column.set_margin_start(18);
+        column.set_margin_end(18);
+        column.append(&place);
+        column.append(&bar);
+        column.append(&context);
+        column.append(&fields);
+        column.append(&steps);
+
+        let clamp = adw::Clamp::builder().maximum_size(680).child(&column).build();
+        let root = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&clamp)
+            .build();
+
+        let inner = Rc::new(Inner {
+            words: RefCell::new(Vec::new()),
+            language: Cell::new(Language::Greek),
+            rows: RefCell::new(Vec::new()),
+            at: Cell::new(0),
+            place,
+            bar,
+            context,
+            before: before.clone(),
+            now,
+            after: after.clone(),
+            fields,
+            previous: previous.clone(),
+            next: next.clone(),
+            earlier: RefCell::new(Vec::new()),
+            picks: RefCell::new(Vec::new()),
+            parse: RefCell::new(None),
+            chips,
+            writing: Cell::new(false),
+            on_change: RefCell::new(None),
+        });
+
+        for (button, by) in [(&previous, -1isize), (&before, -1), (&next, 1), (&after, 1)] {
+            let me = inner.clone();
+            button.connect_clicked(move |_| me.step(by));
+        }
+        {
+            let me = inner.clone();
+            unfinished.connect_clicked(move |_| me.next_unfinished());
+        }
+        {
+            // Page Up and Page Down move between words from anywhere, a field
+            // included, where the arrows already mean something.
+            let me = inner.clone();
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            keys.connect_key_pressed(move |_, key, _, _| {
+                match key {
+                    gtk4::gdk::Key::Page_Down => me.step(1),
+                    gtk4::gdk::Key::Page_Up => me.step(-1),
+                    _ => return glib::Propagation::Proceed,
+                }
+                glib::Propagation::Stop
+            });
+            root.add_controller(keys);
+        }
+
+        Stepper { root, inner }
+    }
+
+    /// Take up a sheet at one of its words.
+    pub fn show(&self, sheet: &Interlinear, at: usize) {
+        *self.inner.words.borrow_mut() = sheet.words.clone();
+        *self.inner.rows.borrow_mut() = sheet.rows.clone();
+        self.inner.language.set(sheet.language);
+        let direction = if sheet.language.right_to_left() {
+            gtk::TextDirection::Rtl
+        } else {
+            gtk::TextDirection::Ltr
+        };
+        self.inner.context.set_direction(direction);
+        self.inner.load(at.min(sheet.words.len().saturating_sub(1)));
+    }
+
+    /// The word in hand.
+    pub fn current(&self) -> usize {
+        self.inner.at.get()
+    }
+
+    /// Called as each field is changed, so nothing typed here waits to be
+    /// kept.
+    pub fn connect_changed(&self, f: impl Fn(&str, &str, &str) + 'static) {
+        *self.inner.on_change.borrow_mut() = Some(Box::new(f));
+    }
+}
+
+/// The first word with something still to be said of it.
+pub fn first_unfinished(words: &[Word], from: usize) -> Option<usize> {
+    let bare = |w: &Word| w.gloss.is_none() || w.parse.is_none();
+    (from..words.len()).find(|n| bare(&words[*n]))
+}
+
+impl Inner {
+    fn step(self: &Rc<Self>, by: isize) {
+        let to = self.at.get() as isize + by;
+        if to >= 0 && (to as usize) < self.words.borrow().len() {
+            self.load(to as usize);
+        }
+    }
+
+    fn next_unfinished(self: &Rc<Self>) {
+        let found = {
+            let words = self.words.borrow();
+            first_unfinished(&words, self.at.get() + 1).or_else(|| first_unfinished(&words, 0))
+        };
+        if let Some(at) = found {
+            self.load(at);
+        }
+    }
+
+    /// Show one word: itself, its neighbours, and its fields.
+    fn load(self: &Rc<Self>, at: usize) {
+        self.at.set(at);
+        let (word, count, before, after) = {
+            let words = self.words.borrow();
+            let Some(word) = words.get(at).cloned() else { return };
+            let near = |n: Option<usize>| {
+                n.and_then(|n| words.get(n)).map(|w| w.text.clone()).unwrap_or_default()
+            };
+            (word, words.len(), near(at.checked_sub(1)), near(Some(at + 1)))
+        };
+
+        let verse = word.verse.as_deref().map(|v| format!(" · {v}")).unwrap_or_default();
+        self.place.set_text(&format!("Word {} of {count}{verse}", at + 1));
+        self.bar.set_fraction((at + 1) as f64 / count.max(1) as f64);
+        self.now.set_text(&word.text);
+        self.before.set_label(&before);
+        self.after.set_label(&after);
+        // A neighbour that is not there keeps its room, so the word in the
+        // middle stays in the middle.
+        self.before.set_opacity(if before.is_empty() { 0.0 } else { 1.0 });
+        self.after.set_opacity(if after.is_empty() { 0.0 } else { 1.0 });
+        self.before.set_sensitive(!before.is_empty());
+        self.after.set_sensitive(!after.is_empty());
+        self.previous.set_sensitive(at > 0);
+        self.next.set_sensitive(at + 1 < count);
+
+        while let Some(child) = self.fields.first_child() {
+            self.fields.remove(&child);
+        }
+        *self.parse.borrow_mut() = None;
+
+        // Gloss, parsing and dictionary form are always asked; after them,
+        // whatever else the sheet shows.
+        let mut names: Vec<String> = ["gloss", "parse", "lemma"].map(String::from).to_vec();
+        for row in self.rows.borrow().iter() {
+            if !names.contains(row) {
+                names.push(row.clone());
+            }
+        }
+        let mut first: Option<gtk::Entry> = None;
+        for name in names {
+            let caption = gtk::Label::new(Some(&caption_for(&name)));
+            caption.add_css_class("oma-group");
+            caption.set_halign(gtk::Align::Start);
+            caption.set_margin_top(8);
+            self.fields.append(&caption);
+
+            let entry = gtk::Entry::builder()
+                .text(word.field(&name).unwrap_or(""))
+                .hexpand(true)
+                .build();
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            line.append(&entry);
+            self.fields.append(&line);
+
+            // The sheet knows the answer. It is shown when asked for, one
+            // field at a time, and is out of sight again at the next word.
+            if let Some(answer) = word.key(&name) {
+                let said = gtk::Label::new(Some(answer));
+                said.add_css_class("oma-key");
+                said.set_halign(gtk::Align::Start);
+                said.set_wrap(true);
+                said.set_xalign(0.0);
+                said.set_selectable(true);
+                said.set_visible(false);
+                let reveal = gtk::Button::builder()
+                    .icon_name("view-reveal-symbolic")
+                    .tooltip_text("Show the answer")
+                    .build();
+                reveal.add_css_class("flat");
+                line.append(&reveal);
+                self.fields.append(&said);
+                reveal.connect_clicked(move |_| said.set_visible(!said.is_visible()));
+            }
+
+            {
+                let (me, name, id) = (self.clone(), name.clone(), word.id.clone());
+                entry.connect_changed(move |entry| {
+                    let value = entry.text();
+                    if let Some(word) = me.words.borrow_mut().get_mut(me.at.get()) {
+                        word.set_field(&name, &value);
+                    }
+                    if let Some(f) = me.on_change.borrow().as_ref() {
+                        f(&id, &name, &value);
+                    }
+                    // A parsing typed into is read again for what was chosen.
+                    if name == "parse" && !me.writing.get() {
+                        me.read_parse(&value);
+                        me.fill_chips();
+                    }
+                });
+            }
+            {
+                let me = self.clone();
+                entry.connect_activate(move |_| me.step(1));
+            }
+
+            if name == "parse" {
+                *self.parse.borrow_mut() = Some(entry.clone());
+                self.fields.append(&self.chips);
+                self.read_parse(word.parse.as_deref().unwrap_or(""));
+                self.fill_chips();
+            }
+            if first.is_none() {
+                first = Some(entry);
+            }
+        }
+
+        if let Some(entry) = first {
+            glib::idle_add_local_once(move || {
+                entry.grab_focus();
+            });
+        }
+    }
+
+    /// Work out from a parsing what was chosen. The last part is the one
+    /// being worked on; the parts before it are settled.
+    fn read_parse(&self, text: &str) {
+        let mut parts: Vec<String> =
+            text.split(" + ").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        let picks = parts.last().and_then(|last| parsing::read(self.language.get(), last));
+        if picks.is_some() {
+            parts.pop();
+        }
+        *self.picks.borrow_mut() = picks.unwrap_or_default();
+        *self.earlier.borrow_mut() = parts;
+    }
+
+    /// Write the parsing from what has been chosen.
+    fn write_parse(&self) {
+        let mut parts = self.earlier.borrow().clone();
+        let now = parsing::spell(self.language.get(), &self.picks.borrow());
+        if !now.is_empty() {
+            parts.push(now);
+        }
+        if let Some(entry) = self.parse.borrow().as_ref() {
+            self.writing.set(true);
+            entry.set_text(&parts.join(" + "));
+            self.writing.set(false);
+        }
+    }
+
+    /// Lay out the questions there are to ask, with what has been answered
+    /// marked.
+    fn fill_chips(self: &Rc<Self>) {
+        while let Some(child) = self.chips.first_child() {
+            self.chips.remove(&child);
+        }
+        let language = self.language.get();
+        if language == Language::Other {
+            return;
+        }
+        let picks = self.picks.borrow().clone();
+        for group in parsing::groups(language, &picks) {
+            let caption = gtk::Label::new(Some(group.name));
+            caption.add_css_class("oma-step-ask");
+            caption.set_halign(gtk::Align::Start);
+            caption.set_margin_top(6);
+            self.chips.append(&caption);
+
+            let chosen = picks.iter().find(|(n, _)| *n == group.name).map(|(_, say)| *say);
+            let flow = gtk::FlowBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .max_children_per_line(12)
+                .min_children_per_line(if chosen.is_some() && group.name == "Part of speech" { 1 } else { 3 })
+                .halign(gtk::Align::Start)
+                .column_spacing(4)
+                .row_spacing(4)
+                .homogeneous(false)
+                .build();
+            for choice in group.choices {
+                // Once the part of speech is settled the rest of them only
+                // push what follows off the screen. The one chosen stays, and
+                // choosing it again brings the others back.
+                if group.name == "Part of speech" && chosen.is_some_and(|c| c != choice.say) {
+                    continue;
+                }
+                let chip = gtk::ToggleButton::with_label(choice.label);
+                chip.set_active(chosen == Some(choice.say));
+                chip.set_focus_on_click(false);
+                chip.add_css_class("oma-chip-pick");
+                let (me, name, say) = (self.clone(), group.name, choice.say);
+                chip.connect_clicked(move |_| {
+                    parsing::choose(me.language.get(), &mut me.picks.borrow_mut(), name, say);
+                    me.write_parse();
+                    // The chips are made again, this one among them, so wait
+                    // until it has finished being clicked.
+                    let me = me.clone();
+                    glib::idle_add_local_once(move || me.fill_chips());
+                });
+                flow.insert(&chip, -1);
+            }
+            self.chips.append(&flow);
+        }
+
+        // A word can be more than one thing -- a preposition and its noun,
+        // a verb and its suffix -- and each is parsed in turn.
+        let more = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        more.set_margin_top(8);
+        let another = gtk::Button::with_label("+ Another part");
+        another.set_tooltip_text(Some(
+            "Keep what is chosen and parse another part of the same word, as for a prefix or a suffix",
+        ));
+        another.set_sensitive(!picks.is_empty());
+        let clear = gtk::Button::with_label("Start over");
+        clear.set_sensitive(!picks.is_empty() || !self.earlier.borrow().is_empty());
+        for b in [&another, &clear] {
+            b.add_css_class("flat");
+            b.set_focus_on_click(false);
+            more.append(b);
+        }
+        self.chips.append(&more);
+        {
+            let me = self.clone();
+            another.connect_clicked(move |_| {
+                let done = parsing::spell(me.language.get(), &me.picks.borrow());
+                if !done.is_empty() {
+                    me.earlier.borrow_mut().push(done);
+                }
+                me.picks.borrow_mut().clear();
+                let me = me.clone();
+                glib::idle_add_local_once(move || me.fill_chips());
+            });
+        }
+        {
+            let me = self.clone();
+            clear.connect_clicked(move |_| {
+                me.earlier.borrow_mut().clear();
+                me.picks.borrow_mut().clear();
+                me.write_parse();
+                let me = me.clone();
+                glib::idle_add_local_once(move || me.fill_chips());
+            });
+        }
+    }
+}
+
+/// What a field is called above its box.
+fn caption_for(name: &str) -> String {
+    match name {
+        "gloss" => "GLOSS".into(),
+        "parse" => "PARSING".into(),
+        "lemma" => "DICTIONARY FORM".into(),
+        other => other.to_uppercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_unfinished_word_lacks_a_gloss_or_a_parsing() {
+        let mut words: Vec<Word> = (1..=4).map(|n| Word::new(format!("w{n}"), "λόγος")).collect();
+        words[0].gloss = Some("word".into());
+        words[0].parse = Some("noun nom sg masc".into());
+        words[1].gloss = Some("word".into());
+        words[3].parse = Some("noun".into());
+        assert_eq!(first_unfinished(&words, 0), Some(1), "glossed but not parsed");
+        assert_eq!(first_unfinished(&words, 2), Some(2));
+        words[1].parse = Some("noun".into());
+        words[2] = words[0].clone();
+        words[3].gloss = Some("word".into());
+        assert_eq!(first_unfinished(&words, 0), None, "nothing left to do");
+    }
+}

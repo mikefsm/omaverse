@@ -14,6 +14,7 @@ use crate::reference::Reference;
 use crate::diagram::Diagram;
 use crate::interlinear::Interlinear;
 use crate::library;
+use crate::stepper::Stepper;
 use crate::wordgrid::WordGrid;
 use crate::model::{parse_path_key, path_key, Document, NodePath, Note, NoteKind};
 use crate::nodeobj::NodeObject;
@@ -46,10 +47,17 @@ const CSS: &str = "
 .oma-doc { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
 .oma-outline { font-size: 10.5pt; }
 .oma-word { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 19pt; }
-.oma-annot { font-size: 9.5pt; opacity: 0.8; }
-.oma-annot-empty { opacity: 0.25; }
+.oma-annot { font-size: 9.5pt; opacity: 0.8; min-height: 15px; }
+button.oma-cell { padding: 1px 6px 3px 6px; min-height: 0; min-width: 0; border-radius: 6px; font-weight: normal; }
+button.oma-cell:focus { background: alpha(@accent_bg_color, 0.14); }
 .oma-key { font-size: 10.5pt; opacity: 0.75; font-style: italic; }
 .oma-verse { font-size: 8pt; opacity: 0.5; min-height: 12px; }
+.oma-step-word { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 40pt; }
+button.oma-step-near { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 22pt; font-weight: normal; opacity: 0.35; }
+button.oma-step-near:hover { opacity: 0.7; }
+.oma-step-ask { font-size: 8.5pt; opacity: 0.6; }
+button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
+.oma-zoom { background: @window_bg_color; border-radius: 8px; opacity: 0.92; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }
 .oma-passage { font-weight: 600; }
@@ -127,6 +135,8 @@ pub struct App {
     to_sheet: gtk::Button,
     /// Shown only while an interlinear is open.
     rows_btn: gtk::Button,
+    /// Turns the sheet into one word at a time, and back.
+    step_btn: gtk::ToggleButton,
     /// The paper chosen last time, so the choice does not have to be made twice
     /// in a row.
     last_paper: Cell<usize>,
@@ -139,6 +149,7 @@ pub struct App {
     last_removal: RefCell<Option<adw::Toast>>,
     /// The interlinear surface, shown instead of the outline for a sheet.
     grid: WordGrid,
+    stepper: Stepper,
     sheet: RefCell<Option<Interlinear>>,
     /// The diagramming surface. It owns the open diagram; `App` only asks for
     /// it when saving.
@@ -283,12 +294,14 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         .build();
 
     let grid = WordGrid::new();
+    let stepper = Stepper::new();
     let canvas = Canvas::new();
 
     let stack = gtk::Stack::new();
     stack.add_named(&empty, Some("empty"));
     stack.add_named(&paned, Some("doc"));
     stack.add_named(&grid.root, Some("interlinear"));
+    stack.add_named(&stepper.root, Some("stepper"));
     stack.add_named(&canvas.root, Some("diagram"));
     stack.set_visible_child_name("empty");
 
@@ -353,6 +366,13 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     rows_btn.set_tooltip_text(Some("Choose what is written under each word"));
     rows_btn.set_visible(false);
     header.pack_end(&rows_btn);
+
+    let step_btn = gtk::ToggleButton::with_label("Word by word");
+    step_btn.set_tooltip_text(Some(
+        "Work through the passage one word at a time, choosing each parsing",
+    ));
+    step_btn.set_visible(false);
+    header.pack_end(&step_btn);
 
     let to_sheet = gtk::Button::with_label("Sheet");
     to_sheet.set_tooltip_text(Some("Open the interlinear this diagram came from"));
@@ -425,6 +445,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         related_btn: related_btn.clone(),
         to_sheet: to_sheet.clone(),
         rows_btn: rows_btn.clone(),
+        step_btn: step_btn.clone(),
         last_paper: Cell::new(0),
         menu_target: RefCell::new(None),
         last_removal: RefCell::new(None),
@@ -440,6 +461,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         gutter: RefCell::new(None),
         doc_overlay: doc_overlay.clone(),
         grid,
+        stepper,
         sheet: RefCell::new(None),
         canvas,
         speller: crate::spell::Speller::new(),
@@ -466,6 +488,41 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     {
         let a = app.clone();
         app.grid.connect_delete(move |id| a.remove_word(&id));
+    }
+    {
+        // What is typed or chosen a word at a time goes straight into the
+        // sheet, so it is saved with everything else and nothing waits on a
+        // button.
+        let a = app.clone();
+        app.stepper.connect_changed(move |id, field, value| {
+            if let Some(word) = a.sheet.borrow_mut().as_mut().and_then(|s| s.word_mut(id)) {
+                word.set_field(field, value);
+            }
+            a.dirty_doc.set(true);
+        });
+    }
+    {
+        let a = app.clone();
+        step_btn.connect_toggled(move |b| {
+            let Some(sheet) = a.sheet.borrow().clone() else { return };
+            if b.is_active() {
+                // Begin at the word the keyboard was on, or failing that
+                // where the work left off.
+                let at = a
+                    .grid
+                    .focused()
+                    .or_else(|| crate::stepper::first_unfinished(&sheet.words, 0))
+                    .unwrap_or(0);
+                a.stepper.show(&sheet, at);
+                a.stack.set_visible_child_name("stepper");
+            } else {
+                a.grid.show(&sheet);
+                a.stack.set_visible_child_name("interlinear");
+                let at = a.stepper.current();
+                let a = a.clone();
+                glib::idle_add_local_once(move || a.grid.focus_word(at));
+            }
+        });
     }
     {
         let a = app.clone();
@@ -2826,6 +2883,8 @@ impl App {
         self.to_diagram.set_visible(false);
         self.to_sheet.set_visible(false);
         self.rows_btn.set_visible(false);
+        self.step_btn.set_active(false);
+        self.step_btn.set_visible(false);
         self.related_btn.set_visible(true);
         *self.path.borrow_mut() = Some(path.clone());
         *self.dstate.borrow_mut() = state::load_doc_state(path);
@@ -4136,6 +4195,8 @@ impl App {
         self.to_diagram.set_visible(false);
         self.to_sheet.set_visible(false);
         self.rows_btn.set_visible(false);
+        self.step_btn.set_active(false);
+        self.step_btn.set_visible(false);
         self.related_btn.set_visible(false);
         self.folds.borrow_mut().clear();
         *self.disk_stamp.borrow_mut() = None;
@@ -5005,6 +5066,8 @@ impl App {
         self.to_diagram.set_visible(false);
         self.to_sheet.set_visible(diagram.source.is_some());
         self.rows_btn.set_visible(false);
+        self.step_btn.set_active(false);
+        self.step_btn.set_visible(false);
         self.related_btn.set_visible(true);
         *self.path.borrow_mut() = Some(path.clone());
         self.record_stamp(path);
@@ -5070,6 +5133,9 @@ impl App {
             .set_title(Some(&format!("{} — Omaverse", sheet.reference)));
 
         self.canvas.clear();
+        *self.sheet.borrow_mut() = None;
+        self.step_btn.set_active(false);
+        self.step_btn.set_visible(true);
         self.grid.show(&sheet);
         *self.sheet.borrow_mut() = Some(sheet);
         self.to_diagram.set_visible(true);
