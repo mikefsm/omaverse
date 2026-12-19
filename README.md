@@ -536,6 +536,44 @@ What was showing is what shows the next time.
 The face is IBM Plex Mono, which is installed with the program (see
 `fonts/OFL.txt`).
 
+### Bible studies and other teaching
+
+Not everything taught is a sermon. **New sermon or study…**, under the + at the
+top of the Library and as **New…** in the sermon manager, asks what kind it is
+— a sermon, a Bible study, or a kind of your own such as Sunday school — what
+passage it is on, and what it is called. It gets a folder in the Library and a
+page to write on, named for its kind: a study has `Bible study.md` where a
+sermon has `Sermon.md`. Interlinears, diagrams and notes can be added to it from
+the + beside it, and need not be.
+
+- On a passage with its book named, it is filed under that book. A study on
+  verses that also have a sermon sits beside the sermon in a folder of its own
+  (`1.1-2.3 Bible study` beside `1.1-2.3`), with its own notes, dates and length.
+  The pane beside either offers the other's interlinears and pages.
+- On no one passage — a topic, or several texts — it is filed under **Topical**
+  by what it is called. The passage may be left empty or name several.
+
+Everything a sermon has, the rest have: the writing page, the length goal, the
+details, Claude's analysis (which is told what kind it is reading), and a place
+on the home page when its day is coming. The kind can be changed in **Details…**,
+which renames the page to match; the folder keeps the name it was given.
+
+The sermon manager lists them all, with a **Kind** column. The list beside the
+year shows everything or one kind alone, and a week stands open when it has none
+of what is shown — so with sermons alone shown, a week with only a midweek study
+is still open. **Add to the calendar** is for what has no place in the Library:
+a guest, a funeral, a week not yet chosen.
+
+Something added to the calendar is kept in the manager alone, in
+`.omaverse/sermons.toml`, and has no page. Open it and press **Move to Library**
+to give it a folder and a page, with its day, place, series, readings and tags
+carried over. If the Library already has that passage — you began work on it
+afterwards — the two become one. The speaker is not carried: what is in the
+Library is yours.
+
+Every folder made before there were kinds is a sermon, and nothing about it
+changes.
+
 ### Having Claude read a sermon
 
 **Analyse the sermon with Claude** in the document menu, or **Claude's

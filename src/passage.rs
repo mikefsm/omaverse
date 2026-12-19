@@ -13,6 +13,72 @@ use crate::reference::Reference;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// What teaching is unless it says otherwise.
+pub const SERMON: &str = "Sermon";
+/// The kinds offered. Any other may be typed.
+pub const FORMS: [&str; 2] = [SERMON, "Bible study"];
+/// The folder that teaching on no one passage is kept in.
+pub const TOPICAL: &str = "Topical";
+
+/// A kind as typed, tidied: nothing for a sermon.
+pub fn read_form(typed: &str) -> Option<String> {
+    let typed = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if typed.is_empty() || typed.eq_ignore_ascii_case(SERMON) {
+        return None;
+    }
+    Some(FORMS.iter().find(|f| f.eq_ignore_ascii_case(&typed)).map_or(typed, |f| f.to_string()))
+}
+
+/// The document in a passage's folder that is the teaching itself, whether
+/// or not it has been begun.
+pub fn main_file(dir: &Path) -> PathBuf {
+    let name = Passage::load(dir).map_or_else(|| format!("{SERMON}.md"), |p| p.main_name());
+    dir.join(name)
+}
+
+/// Is this document the teaching itself -- the sermon, the study -- of the
+/// passage folder it sits in?
+pub fn is_main(document: &Path) -> bool {
+    folder_of(document).is_some_and(|dir| main_file(&dir) == document)
+}
+
+/// What a folder is called for teaching of this kind on these verses. A
+/// sermon's is the verses alone; any other kind says what it is, so that it
+/// can sit beside the sermon on the same verses.
+pub fn folder_for(reference: &Reference, form: Option<&str>) -> String {
+    match form {
+        Some(form) => format!("{} {}", folder_name(reference), tidy_name(form)),
+        None => folder_name(reference),
+    }
+}
+
+/// A title made fit to be a folder's name anywhere.
+pub fn tidy_name(title: &str) -> String {
+    let name: String = title
+        .chars()
+        .map(|c| if c == ':' { '.' } else { c })
+        .filter(|c| !matches!(c, '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
+        .collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = name.trim_matches('.').trim().to_string();
+    if name.is_empty() { "Untitled".to_string() } else { name }
+}
+
+/// Change a folder's kind: the manifest says the new one, and the document
+/// that is the teaching is renamed to match. Nothing is renamed over a
+/// document already there. Returns the old and new paths of that document
+/// where it was moved.
+pub fn change_form(dir: &Path, passage: &mut Passage, typed: &str) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+    let before = dir.join(passage.main_name());
+    passage.set_form(typed);
+    let after = dir.join(passage.main_name());
+    if before == after || !before.is_file() || after.exists() {
+        return Ok(None);
+    }
+    std::fs::rename(&before, &after)?;
+    Ok(Some((before, after)))
+}
+
 /// The file whose presence makes a folder a passage.
 pub const MANIFEST: &str = "passage.toml";
 
@@ -26,8 +92,15 @@ pub struct Passage {
     /// diagram does.
     #[serde(default = "passage_kind")]
     pub kind: String,
-    /// The verses, with their book: `Genesis 18:1-33`.
+    /// The verses, with their book: `Genesis 18:1-33`. Teaching that is on
+    /// no one passage may leave it empty, or name several.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reference: String,
+    /// What kind of teaching this is -- a Bible study, a class -- where it
+    /// is not a sermon. A sermon says nothing, so every folder made before
+    /// there were kinds is a sermon still.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
     /// What the passage is called, when it has a name of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -143,6 +216,7 @@ impl Passage {
         Passage {
             kind: passage_kind(),
             reference: reference.into(),
+            form: None,
             title,
             series: None,
             tags: Vec::new(),
@@ -159,6 +233,59 @@ impl Passage {
 
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// What kind of teaching it is, a sermon unless it says otherwise.
+    pub fn form(&self) -> &str {
+        self.form.as_deref().unwrap_or(SERMON)
+    }
+
+    /// The kind as it reads in the middle of a sentence: "the sermon",
+    /// "the Bible study".
+    pub fn said(&self) -> String {
+        match &self.form {
+            Some(form) => form.clone(),
+            None => SERMON.to_lowercase(),
+        }
+    }
+
+    pub fn is_sermon(&self) -> bool {
+        self.form.is_none()
+    }
+
+    /// Set the kind as it was typed. A blank, or "sermon" however written,
+    /// is a sermon; a kind already offered is spelled as it is offered.
+    pub fn set_form(&mut self, typed: &str) {
+        self.form = read_form(typed);
+    }
+
+    /// What the document that is the teaching itself is called: `Sermon.md`,
+    /// `Bible study.md`. It is named for its kind so that the Library says
+    /// what it is.
+    pub fn main_name(&self) -> String {
+        // Only what every filesystem will take in a name, and never the
+        // name of the notes that sit beside it.
+        let name: String = self
+            .form()
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
+            .collect();
+        let name = name.trim().trim_matches('.').trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("notes") {
+            format!("{SERMON}.md")
+        } else {
+            format!("{name}.md")
+        }
+    }
+
+    /// What it goes by where one name is wanted: its verses, or failing
+    /// those what it is called.
+    pub fn name(&self) -> String {
+        if !self.reference.trim().is_empty() {
+            self.reference.clone()
+        } else {
+            self.title.clone().unwrap_or_else(|| "Untitled".to_string())
+        }
     }
 
     /// Read the passage a folder holds, if it is one.
@@ -185,6 +312,28 @@ impl Passage {
         self.preached = preached;
     }
 
+    /// Take in what was recorded of the same teaching somewhere else: its
+    /// day and place are added, and its series, readings and tags fill what
+    /// is empty here. Nothing already said here is changed.
+    pub fn take_in(&mut self, date: &str, place: &str, series: &str, old: &str, new: &str, tags: &[String]) {
+        let said = |typed: &str| Some(typed.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(date) = said(date) {
+            let mut preached = std::mem::take(&mut self.preached);
+            preached.push(Preached { date, place: said(place) });
+            preached.sort_by(|a, b| a.date.cmp(&b.date));
+            preached.dedup();
+            self.preached = preached;
+        }
+        self.series = self.series.take().or(said(series));
+        self.ot_reading = self.ot_reading.take().or(said(old));
+        self.nt_reading = self.nt_reading.take().or(said(new));
+        for tag in tags {
+            if !self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                self.tags.push(tag.clone());
+            }
+        }
+    }
+
     /// Set the readings, a blank being no reading.
     pub fn set_readings(&mut self, old: &str, new: &str) {
         let tidy = |typed: &str| Some(typed.trim().to_string()).filter(|s| !s.is_empty());
@@ -196,6 +345,9 @@ impl Passage {
     /// Empty when nothing has been recorded.
     pub fn details(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
+        if let Some(form) = &self.form {
+            parts.push(form.clone());
+        }
         if let Some(series) = &self.series {
             parts.push(format!("Series: {series}"));
         }
@@ -225,10 +377,17 @@ impl Passage {
     pub fn label(&self) -> String {
         let verses = Reference::parse(&self.reference)
             .map(|r| r.range())
-            .unwrap_or_else(|| self.reference.clone());
-        match &self.title {
-            Some(title) => format!("{verses} — {title}"),
-            None => verses,
+            .unwrap_or_else(|| self.reference.trim().to_string());
+        let named = match (&self.title, verses.is_empty()) {
+            (Some(title), false) => format!("{verses} — {title}"),
+            (Some(title), true) => title.clone(),
+            (None, false) => verses,
+            (None, true) => "Untitled".to_string(),
+        };
+        // Two folders on the same verses are told apart by what they are.
+        match &self.form {
+            Some(form) => format!("{named} · {form}"),
+            None => named,
         }
     }
 }
@@ -295,6 +454,85 @@ mod tests {
 
     fn r(text: &str) -> Reference {
         Reference::parse(text).unwrap()
+    }
+
+    #[test]
+    fn what_was_recorded_elsewhere_is_taken_in_without_changing_what_is_here() {
+        let mut p = Passage::new("Jude 3-4", None);
+        p.series = Some("Jude".into());
+        p.tags = vec!["Faith".into()];
+        p.preached = vec![Preached { date: "2026-12-27".into(), place: None }];
+        p.take_in("2026-12-20", " Hope Chapel ", "Another", "Isaiah 9:1-7", "", &["faith".into(), "contend".into()]);
+        assert_eq!(p.series.as_deref(), Some("Jude"));
+        assert_eq!(p.ot_reading.as_deref(), Some("Isaiah 9:1-7"));
+        assert_eq!(p.nt_reading, None);
+        assert_eq!(p.tags, ["Faith", "contend"]);
+        let days: Vec<_> = p.preached.iter().map(|d| (d.date.as_str(), d.place.as_deref())).collect();
+        assert_eq!(days, [("2026-12-20", Some("Hope Chapel")), ("2026-12-27", None)]);
+        // The same day again is not a second preaching, and no day is none.
+        p.take_in("2026-12-20", "Hope Chapel", "", "", "", &[]);
+        p.take_in("", "", "", "", "", &[]);
+        assert_eq!(p.preached.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_is_a_sermon_until_it_says_otherwise() {
+        let mut p = Passage::parse("kind = \"passage\"\nreference = \"Jude 3-4\"\n").unwrap();
+        assert!(p.is_sermon());
+        assert_eq!((p.form(), p.main_name().as_str()), ("Sermon", "Sermon.md"));
+        assert!(!p.to_toml().contains("form"), "a sermon is written as it always was");
+
+        p.set_form("  bible   study ");
+        assert_eq!((p.form(), p.main_name().as_str()), ("Bible study", "Bible study.md"));
+        assert_eq!(p.label(), "1:3-4 · Bible study");
+        assert_eq!(Passage::parse(&p.to_toml()).unwrap(), p);
+        p.set_form("SERMON");
+        assert!(p.is_sermon());
+
+        // A kind of one's own, and one that could not be a file's name.
+        p.set_form("Sunday school");
+        assert_eq!(p.main_name(), "Sunday school.md");
+        p.set_form("Q/A: night?");
+        assert_eq!(p.main_name(), "QA night.md");
+        p.set_form("notes");
+        assert_eq!(p.main_name(), "Sermon.md", "never the notes' own name");
+    }
+
+    #[test]
+    fn teaching_on_no_one_passage_goes_by_what_it_is_called() {
+        let text = "kind = \"passage\"\ntitle = \"Prayer\"\nform = \"Bible study\"\n";
+        let p = Passage::parse(text).unwrap();
+        assert_eq!(p.reference, "");
+        assert_eq!(p.label(), "Prayer · Bible study");
+        assert_eq!(p.name(), "Prayer");
+        assert!(is_manifest(&p.to_toml()));
+        assert_eq!(folder_for(&r("Genesis 1:1-2:3"), None), "1.1-2.3");
+        assert_eq!(folder_for(&r("Genesis 1:1-2:3"), Some("Bible study")), "1.1-2.3 Bible study");
+        assert_eq!(tidy_name("  What is prayer?  Part 1: asking "), "What is prayer Part 1. asking");
+        assert_eq!(tidy_name("?"), "Untitled");
+    }
+
+    #[test]
+    fn changing_the_kind_renames_the_document_but_never_over_another() {
+        let dir = std::env::temp_dir().join(format!("omaverse-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = Passage::new("Jude 3-4", None);
+        p.save(&dir).unwrap();
+        std::fs::write(dir.join("Sermon.md"), "words").unwrap();
+        assert!(is_main(&dir.join("Sermon.md")));
+
+        let moved = change_form(&dir, &mut p, "Bible study").unwrap();
+        p.save(&dir).unwrap();
+        assert_eq!(moved, Some((dir.join("Sermon.md"), dir.join("Bible study.md"))));
+        assert_eq!(std::fs::read_to_string(dir.join("Bible study.md")).unwrap(), "words");
+        assert!(is_main(&dir.join("Bible study.md")) && !is_main(&dir.join("Sermon.md")));
+        assert_eq!(main_file(&dir), dir.join("Bible study.md"));
+
+        std::fs::write(dir.join("Sermon.md"), "another").unwrap();
+        assert_eq!(change_form(&dir, &mut p, "").unwrap(), None, "one is there already");
+        assert_eq!(std::fs::read_to_string(dir.join("Bible study.md")).unwrap(), "words");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

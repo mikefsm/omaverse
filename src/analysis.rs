@@ -345,6 +345,8 @@ pub struct Asked {
     pub standard: String,
     pub sermon: String,
     pub reference: String,
+    /// What kind of teaching it is, where it is not a sermon.
+    pub form: Option<String>,
     pub title: Option<String>,
     pub series: Option<String>,
     pub readings: Vec<String>,
@@ -401,7 +403,15 @@ fn tagged(out: &mut String, tag: &str, body: &str) {
 pub fn prompt(asked: &Asked) -> (String, String) {
     let system = format!("{SYSTEM}\n\n{}", doctrine(&asked.standard));
 
-    let mut details = format!("Passage: {}", asked.reference);
+    let mut details = match asked.reference.trim() {
+        "" => "Passage: none in particular; it is on a topic".to_string(),
+        reference => format!("Passage: {reference}"),
+    };
+    if let Some(form) = asked.form.as_deref().filter(|f| !f.trim().is_empty()) {
+        details = format!(
+            "Kind: {form}. This is not a sermon. Wherever these instructions say \"sermon\", read this {form}, and judge it as what it is:              how it will be taught or led, and to whom, and not as a sermon preached to a congregation.\n{details}"
+        );
+    }
     if let Some(title) = asked.title.as_deref().filter(|t| !t.trim().is_empty()) {
         details.push_str(&format!("\nTitle: {title}"));
     }
@@ -1581,6 +1591,21 @@ mod tests {
         assert_eq!(analysis.suggestions[1].area, Area::Doctrine);
         assert_eq!(analysis.remarks[0].chat.iter().map(|t| t.revised).collect::<Vec<_>>(), [false, true]);
         assert!(!analysis.answer(Item::Remark(9), Reply { reply: String::new(), revision: None }));
+    }
+
+    #[test]
+    fn a_study_is_sent_as_a_study_and_a_topic_as_having_no_passage() {
+        let sermon = Asked { sermon: "Grace.".into(), reference: "Jude 3-4".into(), ..Asked::default() };
+        let (_, user) = prompt(&sermon);
+        assert!(user.contains("Passage: Jude 3-4") && !user.contains("Kind:"));
+
+        let study = Asked { form: Some("Bible study".into()), ..sermon.clone() };
+        let (_, user) = prompt(&study);
+        assert!(user.contains("Kind: Bible study. This is not a sermon."));
+        assert!(user.contains("Passage: Jude 3-4"));
+
+        let topic = Asked { reference: " ".into(), ..study };
+        assert!(prompt(&topic).1.contains("Passage: none in particular"));
     }
 
     #[test]

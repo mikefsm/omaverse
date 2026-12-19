@@ -431,7 +431,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     let details_bar = gtk::Button::new();
     details_bar.add_css_class("flat");
     details_bar.add_css_class("oma-details");
-    details_bar.set_tooltip_text(Some("Sermon details — click to change them"));
+    details_bar.set_tooltip_text(Some("Its details — click to change them"));
     let details_text = gtk::Label::new(None);
     details_text.set_xalign(0.0);
     details_text.set_wrap(true);
@@ -643,6 +643,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     new_menu.append(Some("New book"), Some("win.new-book"));
     new_menu.append(Some("New outline"), Some("win.new-outline"));
     new_menu.append(Some("New interlinear"), Some("win.new-interlinear"));
+    new_menu.append(Some("New sermon or study…"), Some("win.new-teaching"));
     new_menu.append(Some("Diagram this interlinear"), Some("win.make-diagram"));
     let new_btn = gtk::MenuButton::builder()
         .icon_name("list-add-symbolic")
@@ -679,7 +680,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     reading_bar.append(&read_btn);
     // The sermons, and the days they are for.
     let sermons_btn = gtk::Button::with_label("Sermons");
-    sermons_btn.set_tooltip_text(Some("Every sermon and its day: the year as a table, and as a wheel"));
+    sermons_btn.set_tooltip_text(Some("Every sermon and study and its day: the year as a table, and as a wheel"));
     sermons_btn.set_margin_start(8);
     sermons_btn.set_margin_end(8);
     sermons_btn.set_margin_bottom(6);
@@ -1064,6 +1065,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         app.sermons.connect_ask(move |ask| match ask {
             crate::sermons::Ask::Details(dir) => a.sermon_details(&dir),
             crate::sermons::Ask::Open(dir) => a.create_piece(&dir, Piece::Sermon),
+            crate::sermons::Ask::New => a.new_teaching(),
+            crate::sermons::Ask::Adopt(entry) => a.adopt(&entry),
         });
         let a = app.clone();
         home_btn.connect_clicked(move |_| a.show_home());
@@ -1151,7 +1154,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         // A passage has a menu of its own: it is a folder of documents, not
         // a document, and what can be done to it is not the same.
         let passage_menu = gio::Menu::new();
-        passage_menu.append(Some("Sermon details…"), Some("win.details-passage"));
+        passage_menu.append(Some("Details…"), Some("win.details-passage"));
         passage_menu.append(Some("Move to Trash…"), Some("win.trash-passage"));
         let passage_popover = gtk::PopoverMenu::from_model(Some(&passage_menu));
         passage_popover.set_parent(&libbox);
@@ -1491,6 +1494,10 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     add_action(&window, "new-book", {
         let a = app.clone();
         move || a.new_book()
+    });
+    add_action(&window, "new-teaching", {
+        let a = app.clone();
+        move || a.new_teaching()
     });
     add_action(&window, "work-on-passage", {
         let a = app.clone();
@@ -3914,7 +3921,7 @@ impl App {
         *self.path.borrow_mut() = Some(path.clone());
         self.sync_details_bar();
         // A sermon is written as a page, not worked as an outline.
-        let sermon = path.file_name().is_some_and(|n| n == "Sermon.md");
+        let sermon = passage::is_main(path);
         self.set_writing(passage::folder_of(path).filter(|_| sermon).as_deref());
         self.fold_btn.set_visible(!self.writing.get());
         *self.dstate.borrow_mut() = state::load_doc_state(path);
@@ -4152,6 +4159,132 @@ impl App {
         dlg.present(Some(&self.window));
     }
 
+    /// Every kind of teaching the Library already holds, for offering again.
+    fn kinds_in_use(&self) -> Vec<String> {
+        let mut kinds: Vec<String> = Vec::new();
+        for group in library::scan(&self.cfg.borrow().outline_dir) {
+            for worked in &group.passages {
+                if let Some(form) = &worked.passage.form {
+                    if !kinds.contains(form) {
+                        kinds.push(form.clone());
+                    }
+                }
+            }
+        }
+        kinds
+    }
+
+    /// Begin a sermon, a study, or any other teaching, without an outline
+    /// to begin it from: say what kind it is, what it is on, and what it is
+    /// called. On a passage it goes under that passage's book; on none, or
+    /// on several, it goes with the topical teaching.
+    fn new_teaching(self: &Rc<Self>) {
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        column.set_size_request(400, -1);
+        let (kind_box, kind) = crate::sermons::kind_picker(passage::FORMS[1], &self.kinds_in_use());
+        column.append(&kind_box);
+        let reference = gtk::Entry::builder()
+            .placeholder_text("Passage — Genesis 18:1-33. Leave empty for a topic")
+            .activates_default(true)
+            .build();
+        let called = gtk::Entry::builder()
+            .placeholder_text("What it is called — needed where there is no one passage")
+            .activates_default(true)
+            .build();
+        column.append(&reference);
+        column.append(&called);
+
+        let dlg = adw::AlertDialog::new(
+            Some("New sermon or study"),
+            Some("It is given a place in the Library with its notes, and shows in the manager. Interlinears and diagrams can be added to it, and need not be."),
+        );
+        dlg.set_extra_child(Some(&column));
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("create", "Start");
+        dlg.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("create"));
+        dlg.set_close_response("cancel");
+        let me = self.clone();
+        dlg.connect_response(None, move |_, answer| {
+            if answer == "create" {
+                me.create_teaching(&kind(), reference.text().trim(), called.text().trim());
+            }
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    fn create_teaching(&self, kind: &str, reference: &str, title: &str) {
+        match self.place_teaching(kind, reference, title) {
+            Some((_, true)) => {
+                self.refresh_library();
+                self.toasts.add_toast(adw::Toast::new("That is already in the Library"));
+            }
+            Some((dir, false)) => {
+                self.sermons.refresh();
+                self.create_piece(&dir, Piece::Sermon);
+            }
+            None => {}
+        }
+    }
+
+    /// Find or make the folder for teaching of this kind on this passage,
+    /// or called this. Says where it is, and whether it was there already.
+    fn place_teaching(&self, kind: &str, reference: &str, title: &str) -> Option<(PathBuf, bool)> {
+        let form = passage::read_form(kind);
+        let root = self.cfg.borrow().outline_dir.clone();
+        // One passage with its book named is filed under that book. Anything
+        // else -- no passage, several, or one that cannot be read as verses
+        // -- is filed by what it is called.
+        let verses = Reference::parse(reference).filter(|r| r.book.is_some());
+        let (dir, kept) = match &verses {
+            Some(verses) => {
+                let book = verses.book.clone().unwrap_or_default();
+                (root.join(book).join(passage::folder_for(verses, form.as_deref())), verses.to_string())
+            }
+            None if title.is_empty() => {
+                self.toasts.add_toast(adw::Toast::new(
+                    "Give it a passage with its book, like Genesis 18:1-33, or say what it is called",
+                ));
+                return None;
+            }
+            None => (root.join(passage::TOPICAL).join(passage::tidy_name(title)), reference.to_string()),
+        };
+        let manifest = dir.join(passage::MANIFEST);
+        if manifest.is_file() {
+            return Some((dir, true));
+        }
+        let mut made = Passage::new(kept, Some(title.to_string()));
+        made.form = form;
+        if let Err(e) = crate::atomic_write(&manifest, made.to_toml().as_bytes()) {
+            eprintln!("omaverse: could not create {}: {e}", manifest.display());
+            self.toasts.add_toast(adw::Toast::new(&format!("Could not start it — {e}")));
+            return None;
+        }
+        Some((dir, false))
+    }
+
+    /// Give a sermon kept in the manager alone its place in the Library: a
+    /// folder and a page, carrying its day and the rest. Where the Library
+    /// already has that passage -- it was begun there afterwards -- the two
+    /// become one, the day going to the one in the Library.
+    fn adopt(&self, entry: &crate::sermons::Entry) {
+        let Some((dir, existed)) = self.place_teaching(&entry.form, &entry.passage, &entry.title) else { return };
+        let Some(mut found) = Passage::load(&dir) else { return };
+        found.take_in(&entry.date, &entry.place, &entry.series, &entry.ot_reading, &entry.nt_reading, &entry.tags);
+        if let Err(e) = found.save(&dir) {
+            eprintln!("omaverse: could not save {}: {e}", dir.display());
+            self.toasts.add_toast(adw::Toast::new(&format!("Could not move it — {e}")));
+            return;
+        }
+        self.sermons.forget(entry);
+        self.create_piece(&dir, Piece::Sermon);
+        let said = match existed {
+            true => format!("Joined to {}, which was already in the Library", found.name()),
+            false => format!("{} is now in the Library", found.name()),
+        };
+        self.toasts.add_toast(adw::Toast::new(&said));
+    }
+
     fn create_passage(&self, reference: &str, title: &str) {
         let Some(verses) = Reference::parse(reference) else {
             self.toasts.add_toast(adw::Toast::new(&format!(
@@ -4182,11 +4315,16 @@ impl App {
     /// Open a passage's notes or its sermon, making it first if this is the
     /// first time. Both are ordinary Markdown, written like any outline.
     fn create_piece(&self, dir: &Path, piece: Piece) {
-        let path = dir.join(piece.file_name());
+        // The sermon's place is taken by whatever the teaching is: a study
+        // has its study where a sermon has its sermon.
+        let path = match piece {
+            Piece::Sermon => passage::main_file(dir),
+            _ => dir.join(piece.file_name()),
+        };
         if !path.exists() {
             let label = passage::piece_label(&path);
             let title = match Passage::load(dir) {
-                Some(p) => format!("{} — {label}", p.reference),
+                Some(p) => format!("{} — {label}", p.name()),
                 None => label,
             };
             let d = Document { title: Some(title), ..Default::default() };
@@ -5643,6 +5781,7 @@ impl App {
 
     /// Find what there is in a passage's folder to set beside its sermon.
     fn fill_beside(&self, dir: &Path) {
+        let main = passage::main_file(dir);
         let mut english = Vec::new();
         let mut texts = Vec::new();
         let mut files = Vec::new();
@@ -5660,16 +5799,64 @@ impl App {
                 }
                 Some(library::Kind::Diagram) => {}
                 _ if path.extension().is_some_and(|e| e == "md")
-                    && path.file_name().is_some_and(|n| n != "Sermon.md") =>
+                    && path != main =>
                 {
                     files.push((stem, Beside::File(path)));
                 }
                 _ => {}
             }
         }
+        // Other teaching on the same verses -- the sermon beside a study, a
+        // study beside the sermon -- lends what was made for it: the sheets
+        // this one has none of its own of, and its pages.
+        let reference = Passage::load(dir).map(|p| p.reference).unwrap_or_default();
+        let verses = Reference::parse(&reference);
+        let mut beside: Vec<(PathBuf, Passage)> = dir
+            .parent()
+            .filter(|_| verses.is_some())
+            .and_then(|above| std::fs::read_dir(above).ok())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|other| other != dir)
+                    .filter_map(|other| Passage::load(&other).map(|p| (other, p)))
+                    .filter(|(_, p)| Reference::parse(&p.reference) == verses)
+                    .collect()
+            })
+            .unwrap_or_default();
+        beside.sort_by_key(|(path, p)| (!p.is_sermon(), path.clone()));
+        for (other, lent) in beside {
+            let whose = lent.said();
+            let lent_main = other.join(lent.main_name());
+            let mut names: Vec<PathBuf> = std::fs::read_dir(&other)
+                .map(|entries| entries.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            names.sort();
+            for path in names {
+                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                match library::kind_of(&path) {
+                    Some(library::Kind::Interlinear) => {
+                        let language = stem.split(' ').next().unwrap_or("").to_string();
+                        let label = format!("My English, from the {language}");
+                        if !english.iter().any(|(l, _)| *l == label) {
+                            english.push((label, Beside::English(path.clone())));
+                            texts.push((format!("The {language} text"), Beside::Text(path)));
+                        }
+                    }
+                    Some(library::Kind::Diagram) => {}
+                    _ if path == lent_main => {
+                        files.push((format!("The {whose} on these verses"), Beside::File(path)));
+                    }
+                    _ if path.extension().is_some_and(|e| e == "md") => {
+                        files.push((format!("{stem}, from the {whose}"), Beside::File(path)));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // The book's outline is in the folder above, and may have a section
         // on these verses.
-        let reference = Passage::load(dir).map(|p| p.reference).unwrap_or_default();
         if let (Some(wanted), Some(book)) = (Reference::parse(&reference), dir.parent()) {
             let mut outlines: Vec<PathBuf> = std::fs::read_dir(book)
                 .map(|entries| entries.flatten().map(|e| e.path()).collect())
@@ -5852,6 +6039,7 @@ impl App {
             standard: cfg.standard.clone().unwrap_or_default(),
             sermon,
             reference: found.as_ref().map(|p| p.reference.clone()).unwrap_or_default(),
+            form: found.as_ref().and_then(|p| p.form.clone()),
             title: found.as_ref().and_then(|p| p.title.clone()),
             series: found.as_ref().and_then(|p| p.series.clone()),
             readings: found.iter().flat_map(|p| [p.ot_reading.clone(), p.nt_reading.clone()]).flatten().collect(),
@@ -6272,7 +6460,7 @@ impl App {
             for worked in &group.passages {
                 // The sermon itself, if it has been begun, and otherwise
                 // whatever there is of the passage.
-                let sermon = worked.dir.join(crate::passage::Piece::Sermon.file_name());
+                let sermon = worked.dir.join(worked.passage.main_name());
                 // How far along it is, if it has been begun and has a length
                 // to come to.
                 let progress = worked.passage.word_goal.and_then(|goal| {
@@ -6550,7 +6738,7 @@ impl App {
             .path
             .borrow()
             .as_ref()
-            .filter(|p| p.file_name().is_some_and(|n| n == "Sermon.md"))
+            .filter(|p| passage::is_main(p))
             .and_then(|p| passage::folder_of(p))
             .and_then(|dir| Passage::load(&dir));
         self.details_bar.set_visible(sermon.is_some());
@@ -6582,10 +6770,14 @@ impl App {
             label
         };
 
+        column.append(&caption("Kind"));
+        let (kind_box, kind) = crate::sermons::kind_picker(found.form(), &self.kinds_in_use());
+        column.append(&kind_box);
+
         column.append(&caption("Series"));
         let series = gtk::Entry::builder()
             .text(found.series.as_deref().unwrap_or(""))
-            .placeholder_text("The series this sermon belongs to")
+            .placeholder_text("The series it belongs to")
             .build();
         column.append(&series);
 
@@ -6616,10 +6808,10 @@ impl App {
             .build();
         column.append(&new_reading);
 
-        column.append(&caption("Preached"));
+        column.append(&caption(if found.is_sermon() { "Preached" } else { "When and where" }));
         let dlg = adw::AlertDialog::new(
-            Some("Sermon details"),
-            Some(&format!("For the sermon on {}.", found.reference)),
+            Some("Details"),
+            Some(&format!("For the {} on {}.", found.said(), found.name())),
         );
         let times = gtk::Box::new(gtk::Orientation::Vertical, 6);
         column.append(&times);
@@ -6807,9 +6999,37 @@ impl App {
             current.set_details(&series.text(), passage::read_tags(&tags.text()), preached);
             current.word_goal = passage::read_goal(&goal.text());
             current.set_readings(&old_reading.text(), &new_reading.text());
+            // A change of kind renames the document that is the teaching,
+            // so it is saved first if it is the one open.
+            let open_here = me.path.borrow().as_deref().is_some_and(|p| passage::folder_of(p).as_deref() == Some(&dir));
+            // Only a page is saved this way; a sheet or a diagram saves
+            // itself, and is not what gets renamed.
+            if me.path.borrow().as_deref().is_some_and(passage::is_main) {
+                me.save_doc();
+            }
+            let moved = match passage::change_form(&dir, &mut current, &kind()) {
+                Ok(moved) => moved,
+                Err(e) => {
+                    eprintln!("omaverse: could not rename in {}: {e}", dir.display());
+                    me.toasts.add_toast(adw::Toast::new(&format!("Could not change the kind — {e}")));
+                    return;
+                }
+            };
             match current.save(&dir) {
                 Ok(()) => {
                     me.refresh_library();
+                    match moved {
+                        Some((old, new)) if me.path.borrow().as_deref() == Some(&old) => me.open(&new),
+                        _ if open_here => {
+                            // What is open may have become, or stopped
+                            // being, the teaching itself.
+                            let again = me.path.borrow().clone();
+                            if let Some(path) = again.filter(|p| passage::is_main(p) != me.writing.get()) {
+                                me.open(&path);
+                            }
+                        }
+                        _ => {}
+                    }
                     me.sync_details_bar();
                 }
                 Err(e) => {
@@ -7773,12 +7993,20 @@ impl App {
                 // has to say which book it means.
                 let label = match &g.name {
                     Some(_) => worked.passage.label(),
-                    None => match &worked.passage.title {
-                        Some(t) => format!("{} — {t}", worked.passage.reference),
-                        None => worked.passage.reference.clone(),
-                    },
+                    None if worked.passage.reference.trim().is_empty() => worked.passage.label(),
+                    None => {
+                        let named = match &worked.passage.title {
+                            Some(t) => format!("{} — {t}", worked.passage.reference),
+                            None => worked.passage.reference.clone(),
+                        };
+                        match &worked.passage.form {
+                            Some(form) => format!("{named} · {form}"),
+                            None => named,
+                        }
+                    }
                 };
-                let (row, arrow) = passage_row(&label, &worked.dir, &worked.passage.details(), level);
+                let (row, arrow) =
+                    passage_row(&label, &worked.dir, &worked.passage.details(), worked.passage.form(), level);
                 arrows.push((key.clone(), arrow));
                 self.libbox.append(&row);
                 let mut within = above.clone();
@@ -8156,7 +8384,7 @@ fn entry_row(title: &str, kind: Option<library::Kind>, level: i32) -> gtk::ListB
 
 /// A passage in the Library: its verses, an arrow that opens and closes what
 /// has been made for it, and a + for starting the next piece of work on it.
-fn passage_row(label: &str, dir: &Path, details: &str, level: i32) -> (gtk::ListBoxRow, gtk::Image) {
+fn passage_row(label: &str, dir: &Path, details: &str, form: &str, level: i32) -> (gtk::ListBoxRow, gtk::Image) {
     let name = gtk::Label::builder()
         .label(label)
         .xalign(0.0)
@@ -8176,14 +8404,14 @@ fn passage_row(label: &str, dir: &Path, details: &str, level: i32) -> (gtk::List
     for (text, action) in [
         ("New interlinear…", "win.passage-sheet"),
         ("Notes", "win.passage-notes"),
-        ("Sermon", "win.passage-sermon"),
+        (form, "win.passage-sermon"),
     ] {
         let item = gio::MenuItem::new(Some(text), None);
         item.set_action_and_target_value(Some(action), Some(&target));
         menu.append_item(&item);
     }
     let about = gio::Menu::new();
-    let item = gio::MenuItem::new(Some("Sermon details…"), None);
+    let item = gio::MenuItem::new(Some("Details…"), None);
     item.set_action_and_target_value(Some("win.passage-details"), Some(&target));
     about.append_item(&item);
     menu.append_section(None, &about);

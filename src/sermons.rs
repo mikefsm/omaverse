@@ -123,6 +123,9 @@ pub struct Entry {
     pub date: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// What kind of teaching it is, where it is not a sermon.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub form: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub passage: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -184,6 +187,8 @@ struct Row {
     /// which week it is.
     first: bool,
     day: Option<i64>,
+    /// What kind of teaching it is: a sermon, a study.
+    kind: String,
     title: String,
     series: String,
     passage: String,
@@ -208,6 +213,7 @@ fn sermons(groups: &[library::Group], own: &[Entry]) -> Vec<Row> {
                 week: None,
                 first: false,
                 day: None,
+                kind: p.form().to_string(),
                 title: p.title.clone().unwrap_or_default(),
                 series: p.series.clone().unwrap_or_default(),
                 passage: p.reference.clone(),
@@ -238,6 +244,7 @@ fn sermons(groups: &[library::Group], own: &[Entry]) -> Vec<Row> {
             week: None,
             first: false,
             day: read_day(&entry.date),
+            kind: passage::read_form(&entry.form).unwrap_or_else(|| passage::SERMON.to_string()),
             title: entry.title.clone(),
             series: entry.series.clone(),
             passage: entry.passage.clone(),
@@ -249,6 +256,65 @@ fn sermons(groups: &[library::Group], own: &[Entry]) -> Vec<Row> {
         });
     }
     out
+}
+
+/// The kinds there are among these, sermons first and the rest by name.
+fn kinds_of(all: &[Row]) -> Vec<String> {
+    let mut kinds: Vec<String> = Vec::new();
+    for row in all {
+        if row.kind != passage::SERMON && !kinds.contains(&row.kind) {
+            kinds.push(row.kind.clone());
+        }
+    }
+    kinds.sort_by_key(|k| k.to_lowercase());
+    kinds.insert(0, passage::SERMON.to_string());
+    kinds
+}
+
+/// Only what is of one kind, or everything where none is asked for.
+fn of_kind(all: &[Row], kind: Option<&str>) -> Vec<Row> {
+    all.iter().filter(|row| kind.is_none_or(|k| row.kind == k)).cloned().collect()
+}
+
+/// A way to say what kind of teaching something is: the kinds offered, those
+/// already in use, and room to type another. Returns the widget, and how to
+/// read what was chosen.
+pub fn kind_picker(current: &str, in_use: &[String]) -> (gtk::Box, impl Fn() -> String + Clone) {
+    let mut kinds: Vec<String> = passage::FORMS.iter().map(|f| f.to_string()).collect();
+    for kind in in_use.iter().chain(std::iter::once(&current.to_string())) {
+        if !kind.trim().is_empty() && !kinds.iter().any(|k| k.eq_ignore_ascii_case(kind)) {
+            kinds.push(kind.clone());
+        }
+    }
+    let other = kinds.len() as u32;
+    let mut shown: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
+    shown.push("Another kind…");
+    let pick = gtk::DropDown::from_strings(&shown);
+    pick.set_selected(kinds.iter().position(|k| k.eq_ignore_ascii_case(current)).unwrap_or(0) as u32);
+    pick.set_hexpand(true);
+    let typed = gtk::Entry::builder()
+        .placeholder_text("What kind — Sunday school, a devotional")
+        .hexpand(true)
+        .visible(false)
+        .build();
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    line.append(&pick);
+    line.append(&typed);
+    {
+        let typed = typed.clone();
+        pick.connect_selected_notify(move |pick| {
+            let own = pick.selected() == other;
+            typed.set_visible(own);
+            if own {
+                typed.grab_focus();
+            }
+        });
+    }
+    let read = move || match pick.selected() {
+        at if at == other => typed.text().trim().to_string(),
+        at => kinds.get(at as usize).cloned().unwrap_or_default(),
+    };
+    (line, read)
 }
 
 /// A year's table: its weeks in order, each with its sermons or standing
@@ -271,6 +337,7 @@ fn year_table(all: &[Row], year: i64) -> Vec<Row> {
                 week: None,
                 first: false,
                 day,
+                kind: String::new(),
                 title: String::new(),
                 series: String::new(),
                 passage: String::new(),
@@ -303,6 +370,10 @@ pub enum Ask {
     Details(PathBuf),
     /// Open the sermon of the passage in this folder.
     Open(PathBuf),
+    /// Begin a sermon or a study in the Library.
+    New,
+    /// Give this one, kept in the manager alone, a place in the Library.
+    Adopt(Box<Entry>),
 }
 
 struct Inner {
@@ -314,6 +385,13 @@ struct Inner {
     rows: RefCell<Vec<Row>>,
     weeks: RefCell<Vec<i64>>,
     own: RefCell<Vec<Entry>>,
+    /// The kind being shown alone, if one is.
+    only: RefCell<Option<String>>,
+    /// The kinds the filter offers, after "Everything".
+    kinds: RefCell<Vec<String>>,
+    filter: gtk::DropDown,
+    /// Whether the filter is being filled, not chosen from.
+    filling: Cell<bool>,
     store: gio::ListStore,
     selection: gtk::SingleSelection,
     table: gtk::ColumnView,
@@ -377,6 +455,7 @@ impl Sermons {
             _ => String::new(),
         }));
         table.append_column(&column("Day", false, false, |row| row.day.map(day_label).unwrap_or_default()));
+        table.append_column(&column("Kind", false, false, |row| row.kind.clone()));
         table.append_column(&column("Title", true, false, |row| match row.from {
             From::Open => "—".to_string(),
             _ if row.title.is_empty() => "Untitled".to_string(),
@@ -416,13 +495,17 @@ impl Sermons {
         which.append(&as_table);
         which.append(&as_wheel);
         let space = gtk::Box::builder().hexpand(true).build();
-        let open_btn = gtk::Button::with_label("Open sermon");
-        open_btn.set_tooltip_text(Some("Open the sermon that is picked, to write it"));
+        let filter = gtk::DropDown::from_strings(&["Everything"]);
+        filter.set_tooltip_text(Some("Show everything, or one kind alone. A week stands open when it has none of what is shown"));
+        filter.set_margin_start(12);
+        let open_btn = gtk::Button::with_label("Open");
+        open_btn.set_tooltip_text(Some("Open the sermon or study that is picked, to write it"));
+        let new_btn = gtk::Button::with_label("New…");
+        new_btn.set_tooltip_text(Some("Begin a sermon or a study in the Library, with a page to write it on"));
         let details_btn = gtk::Button::with_label("Details…");
         details_btn.set_tooltip_text(Some("Its day, series, readings and the rest (Enter)"));
-        let add_btn = gtk::Button::with_label("Add sermon");
-        add_btn.set_tooltip_text(Some("A sermon that is not a passage in the Library: a guest, a funeral, a week not yet chosen"));
-        add_btn.add_css_class("suggested-action");
+        let add_btn = gtk::Button::with_label("Add to the calendar");
+        add_btn.set_tooltip_text(Some("A sermon or study that has no place in the Library: a guest, a funeral, a week not yet chosen"));
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.set_margin_top(8);
         bar.set_margin_bottom(8);
@@ -432,10 +515,13 @@ impl Sermons {
         bar.append(&year_label);
         bar.append(&later);
         bar.append(&which);
+        bar.append(&filter);
         bar.append(&space);
         bar.append(&open_btn);
         bar.append(&details_btn);
         bar.append(&add_btn);
+        bar.append(&new_btn);
+        new_btn.add_css_class("suggested-action");
         which.set_margin_start(12);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -451,6 +537,10 @@ impl Sermons {
             rows: RefCell::new(Vec::new()),
             weeks: RefCell::new(Vec::new()),
             own: RefCell::new(Vec::new()),
+            only: RefCell::new(None),
+            kinds: RefCell::new(Vec::new()),
+            filter: filter.clone(),
+            filling: Cell::new(false),
             store,
             selection: selection.clone(),
             table: table.clone(),
@@ -467,6 +557,20 @@ impl Sermons {
             earlier.connect_clicked(move |_| me.turn(-1));
             let me = inner.clone();
             later.connect_clicked(move |_| me.turn(1));
+            let me = inner.clone();
+            new_btn.connect_clicked(move |_| me.say(Ask::New));
+            let me = inner.clone();
+            filter.connect_selected_notify(move |filter| {
+                if me.filling.get() {
+                    return;
+                }
+                let only = match filter.selected() {
+                    0 => None,
+                    at => me.kinds.borrow().get(at as usize - 1).cloned(),
+                };
+                *me.only.borrow_mut() = only;
+                me.fill();
+            });
             let views = views.clone();
             as_wheel.connect_toggled(move |b| {
                 views.set_visible_child_name(if b.is_active() { "wheel" } else { "table" });
@@ -558,6 +662,20 @@ impl Sermons {
         self.inner.fill();
     }
 
+    /// Forget one of the sermons kept here alone, it having been given a
+    /// place in the Library. Only the first like it goes.
+    pub fn forget(&self, entry: &Entry) {
+        let library = self.inner.library.borrow().clone();
+        let mut all = load(&library);
+        if let Some(at) = all.iter().position(|e| e == entry) {
+            all.remove(at);
+            if let Err(e) = save(&library, &all) {
+                eprintln!("omaverse: could not save the sermons: {e}");
+            }
+        }
+        self.inner.fill();
+    }
+
     pub fn connect_ask(&self, f: impl Fn(Ask) + 'static) {
         *self.inner.ask.borrow_mut() = Some(Box::new(f));
     }
@@ -587,6 +705,27 @@ impl Inner {
         let library = self.library.borrow().clone();
         let own = load(&library);
         let all = sermons(&library::scan(&library), &own);
+        // The filter offers what there is. A kind that has gone -- its last
+        // study removed -- stops being asked for.
+        let kinds = kinds_of(&all);
+        if self.only.borrow().as_ref().is_some_and(|only| !kinds.contains(only)) {
+            *self.only.borrow_mut() = None;
+        }
+        if *self.kinds.borrow() != kinds {
+            self.filling.set(true);
+            let mut shown = vec!["Everything"];
+            shown.extend(kinds.iter().map(|k| k.as_str()));
+            self.filter.set_model(Some(&gtk::StringList::new(&shown)));
+            *self.kinds.borrow_mut() = kinds.clone();
+            self.filling.set(false);
+        }
+        let at = self.only.borrow().as_ref().and_then(|only| kinds.iter().position(|k| k == only)).map_or(0, |n| n + 1);
+        if self.filter.selected() != at as u32 {
+            self.filling.set(true);
+            self.filter.set_selected(at as u32);
+            self.filling.set(false);
+        }
+        let all = of_kind(&all, self.only.borrow().as_deref());
         let rows = year_table(&all, self.year.get());
         let kept = self.chosen().map(|at| {
             let row = &self.rows.borrow()[at];
@@ -663,7 +802,17 @@ impl Inner {
             entry
         };
         let date = field(0, "Day", &was.date, "2026-12-20, or 12/20/2026 — blank for none yet");
-        let title = field(1, "Title", &was.title, "What the sermon is called");
+        // A new one is of the kind being shown, if one kind is.
+        let starts = match (which, self.only.borrow().as_ref()) {
+            (None, Some(only)) => only.clone(),
+            _ => passage::read_form(&was.form).unwrap_or_else(|| passage::SERMON.to_string()),
+        };
+        let (kind_box, kind) = kind_picker(&starts, &self.kinds.borrow());
+        let kind_label = gtk::Label::builder().label("Kind").xalign(1.0).build();
+        kind_label.add_css_class("dim-label");
+        grid.attach(&kind_label, 0, 9, 1, 1);
+        grid.attach(&kind_box, 1, 9, 1, 1);
+        let title = field(1, "Title", &was.title, "What it is called");
         let text = field(2, "Passage", &was.passage, "Psalm 87");
         let series = field(3, "Series", &was.series, "The series it belongs to");
         let speaker = field(4, "Speaker", &was.speaker, "Whoever is preaching, if not you");
@@ -673,14 +822,16 @@ impl Inner {
         let tags = field(8, "Tags", &was.tags.join(", "), "Separated by commas");
 
         let dlg = adw::AlertDialog::new(
-            Some(if which.is_some() { "Sermon" } else { "Add a sermon" }),
-            Some("A sermon kept in the manager alone. One on a passage in the Library is given its day in that passage's details."),
+            Some(if which.is_some() { "On the calendar" } else { "Add to the calendar" }),
+            Some("Kept in the manager alone, with no page to write it on. One in the Library is given its day in its details."),
         );
         dlg.set_extra_child(Some(&grid));
         dlg.add_response("cancel", "Cancel");
         if which.is_some() {
             dlg.add_response("remove", "Remove");
             dlg.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+            // Its place in the Library: a folder, and a page to write it on.
+            dlg.add_response("adopt", "Move to Library");
         }
         dlg.add_response("save", "Save");
         dlg.set_response_appearance("save", adw::ResponseAppearance::Suggested);
@@ -702,7 +853,7 @@ impl Inner {
         }
         let me = self.clone();
         dlg.connect_response(None, move |_, answer| {
-            if answer != "save" && answer != "remove" {
+            if answer != "save" && answer != "remove" && answer != "adopt" {
                 return;
             }
             // Read afresh, so that nothing written meanwhile is lost.
@@ -712,6 +863,7 @@ impl Inner {
             let made = Entry {
                 date: passage::read_date(&date.text()).unwrap_or_default(),
                 title: title.text().trim().to_string(),
+                form: passage::read_form(&kind()).unwrap_or_default(),
                 passage: text.text().trim().to_string(),
                 series: series.text().trim().to_string(),
                 speaker: speaker.text().trim().to_string(),
@@ -720,6 +872,19 @@ impl Inner {
                 nt_reading: new.text().trim().to_string(),
                 tags: passage::read_tags(&tags.text()),
             };
+            if answer == "adopt" {
+                // As it now reads, saved first so that what is moved and
+                // what is then forgotten are the same.
+                let Some(n) = at else { return };
+                all[n] = made.clone();
+                if let Err(e) = save(&library, &all) {
+                    eprintln!("omaverse: could not save the sermons: {e}");
+                    return;
+                }
+                me.fill();
+                me.say(Ask::Adopt(Box::new(made)));
+                return;
+            }
             match (answer, at) {
                 ("remove", Some(n)) => {
                     all.remove(n);
@@ -1059,6 +1224,37 @@ fn arc_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_study_is_listed_with_the_sermons_and_can_be_shown_alone() {
+        use crate::passage::Passage;
+        let mut study = Passage::new("Jude 3-4", Some("Contend".into()));
+        study.set_form("Bible study");
+        study.preached = vec![passage::Preached { date: "2026-12-16".into(), place: None }];
+        let mut sermon = Passage::new("Jude 3-4", None);
+        sermon.preached = vec![passage::Preached { date: "2026-12-20".into(), place: None }];
+        let worked = |p: Passage, dir: &str| library::Worked { dir: dir.into(), passage: p, entries: Vec::new() };
+        let groups = vec![library::Group {
+            name: Some("Jude".into()),
+            entries: Vec::new(),
+            passages: vec![worked(sermon, "a"), worked(study, "b")],
+        }];
+        let own = vec![
+            Entry { date: "2026-12-27".into(), title: "A guest".into(), ..Entry::default() },
+            Entry { date: "2026-12-30".into(), form: "prayer meeting".into(), ..Entry::default() },
+        ];
+        let all = sermons(&groups, &own);
+        let kinds: Vec<&str> = all.iter().map(|row| row.kind.as_str()).collect();
+        assert_eq!(kinds, ["Sermon", "Bible study", "Sermon", "prayer meeting"]);
+        assert_eq!(kinds_of(&all), ["Sermon", "Bible study", "prayer meeting"]);
+
+        // With sermons alone shown, the week that has only a study is open.
+        let week = day_number(2026, 12, 13);
+        let filled = |rows: &[Row]| rows.iter().any(|r| r.week == Some(week) && r.from != From::Open);
+        assert!(filled(&year_table(&all, 2026)));
+        assert!(!filled(&year_table(&of_kind(&all, Some("Sermon")), 2026)));
+        assert!(filled(&year_table(&of_kind(&all, Some("Bible study")), 2026)));
+    }
 
     #[test]
     fn days_are_counted_and_read_back() {

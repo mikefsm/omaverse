@@ -150,10 +150,18 @@ pub fn scan(root: &Path) -> Vec<Group> {
         // they are preached in. One whose verses cannot be read goes last.
         g.passages.sort_by_key(|w| {
             let at = Reference::parse(&w.passage.reference).map(|r| (r.start, r.end));
-            (at.is_none(), at, w.passage.reference.to_lowercase())
+            // On the same verses the sermon comes first, then the rest by
+            // what they are and what they are called.
+            let rest = (
+                w.passage.reference.to_lowercase(),
+                w.passage.form.clone().unwrap_or_default().to_lowercase(),
+                w.passage.title.clone().unwrap_or_default().to_lowercase(),
+            );
+            (at.is_none(), at, !w.passage.is_sermon(), rest)
         });
         for w in &mut g.passages {
-            w.entries.sort_by_key(|e| piece_order(&e.path));
+            let main = w.passage.main_name();
+            w.entries.sort_by_key(|e| piece_order(&e.path, &main));
         }
     }
 
@@ -169,9 +177,12 @@ pub fn scan(root: &Path) -> Vec<Group> {
 /// Where a piece comes in its passage: the order the work is done in. An
 /// interlinear, then the diagram made from it, language by language; then the
 /// notes, and the sermon last.
-fn piece_order(path: &Path) -> (u8, String) {
+fn piece_order(path: &Path, main: &str) -> (u8, String) {
     let name = crate::passage::piece_label(path).to_lowercase();
-    let step = if name.ends_with("interlinear") {
+    let is_main = path.file_name().is_some_and(|n| n.to_string_lossy() == main);
+    let step = if is_main {
+        5
+    } else if name.ends_with("interlinear") {
         0
     } else if name.ends_with("diagram") {
         1
@@ -179,8 +190,6 @@ fn piece_order(path: &Path) -> (u8, String) {
         2
     } else if name == "notes" {
         4
-    } else if name == "sermon" {
-        5
     } else {
         3
     };
@@ -416,7 +425,7 @@ pub fn search(root: &Path, query: &str) -> Vec<Hit> {
             if !details.to_lowercase().contains(&needle) {
                 continue;
             }
-            let sermon = crate::passage::Piece::Sermon.file_name();
+            let sermon = worked.passage.main_name();
             let opens = worked
                 .entries
                 .iter()
@@ -426,7 +435,7 @@ pub fn search(root: &Path, query: &str) -> Vec<Hit> {
                 out.push(Hit {
                     path: entry.path.clone(),
                     kind: entry.kind,
-                    title: worked.passage.reference.clone(),
+                    title: worked.passage.name(),
                     line: None,
                     context: details,
                 });
@@ -803,6 +812,46 @@ Mercy to you, and peace, and love.
         assert_eq!(groups[0].name, None, "not a book called 'Jude 3-4'");
         assert_eq!(groups[0].passages.len(), 1);
         assert_eq!(groups[0].passages[0].entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_study_sits_beside_the_sermon_and_its_own_document_comes_last() {
+        use crate::passage::{Passage, MANIFEST};
+        let d = std::env::temp_dir().join(format!("omaverse-study-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let sermon = d.join("Jude").join("1.3-4");
+        let study = d.join("Jude").join("1.3-4 Bible study");
+        let topical = d.join("Topical").join("Prayer");
+        for dir in [&sermon, &study, &topical] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(sermon.join(MANIFEST), Passage::new("Jude 3-4", None).to_toml()).unwrap();
+        let mut p = Passage::new("Jude 3-4", Some("Contend".into()));
+        p.set_form("Bible study");
+        p.tags = vec!["midweek".into()];
+        std::fs::write(study.join(MANIFEST), p.to_toml()).unwrap();
+        std::fs::write(study.join("Notes.md"), "").unwrap();
+        std::fs::write(study.join("Bible study.md"), "").unwrap();
+        std::fs::write(study.join("Aside.md"), "").unwrap();
+        let mut p = Passage::new("", Some("Prayer".into()));
+        p.set_form("Bible study");
+        std::fs::write(topical.join(MANIFEST), p.to_toml()).unwrap();
+
+        let groups = scan(&d);
+        let names: Vec<_> = groups.iter().map(|g| g.name.clone().unwrap()).collect();
+        assert_eq!(names, ["Jude", "Topical"]);
+        let labels: Vec<_> = groups[0].passages.iter().map(|w| w.passage.label()).collect();
+        assert_eq!(labels, ["1:3-4", "1:3-4 — Contend · Bible study"]);
+        let pieces: Vec<_> =
+            groups[0].passages[1].entries.iter().map(|e| crate::passage::piece_label(&e.path)).collect();
+        assert_eq!(pieces, ["Aside", "Notes", "Bible study"]);
+        assert_eq!(groups[1].passages[0].passage.label(), "Prayer · Bible study");
+
+        // Found by what is recorded of it, and opened at the study itself.
+        let hits = search(&d, "midweek");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("Bible study.md"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
