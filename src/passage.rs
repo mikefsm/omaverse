@@ -41,6 +41,9 @@ pub struct Passage {
     /// more than once and in more than one place, so this is a list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preached: Vec<Preached>,
+    /// How many words the sermon is meant to run to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_goal: Option<u32>,
 }
 
 /// One preaching of a sermon: when, and where.
@@ -77,6 +80,38 @@ pub fn read_date(typed: &str) -> Option<String> {
     (day >= 1 && day <= days).then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
+/// Read a length in words as someone would type it: `3000`, `3,000` or
+/// `3000 words`. Nothing, or nought, is no goal at all.
+pub fn read_goal(typed: &str) -> Option<u32> {
+    let digits: String = typed.chars().filter(|c| !matches!(c, ',' | ' ' | '.')).take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// A count as it is read: `3,000`.
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How far along a sermon is, as it is shown under the page: the words so
+/// far against the words meant, when a length was set.
+pub fn progress(words: usize, goal: Option<u32>) -> (String, Option<f64>) {
+    match goal {
+        Some(goal) => (
+            format!("{} of {} words", thousands(words), thousands(goal as usize)),
+            Some((words as f64 / goal as f64).min(1.0)),
+        ),
+        None => (format!("{} {}", thousands(words), if words == 1 { "word" } else { "words" }), None),
+    }
+}
+
 /// Split `creation, sabbath; rest` into tags, dropping blanks and repeats.
 pub fn read_tags(typed: &str) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
@@ -99,6 +134,7 @@ impl Passage {
             series: None,
             tags: Vec::new(),
             preached: Vec::new(),
+            word_goal: None,
         }
     }
 
@@ -233,6 +269,23 @@ mod tests {
 
     fn r(text: &str) -> Reference {
         Reference::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_length_is_read_as_typed_and_shown_against_the_count() {
+        assert_eq!(read_goal("3000"), Some(3000));
+        assert_eq!(read_goal(" 3,000 words"), Some(3000));
+        assert_eq!(read_goal(""), None);
+        assert_eq!(read_goal("0"), None);
+        assert_eq!(read_goal("about"), None);
+        assert_eq!(progress(1240, Some(3000)), ("1,240 of 3,000 words".to_string(), Some(1240.0 / 3000.0)));
+        assert_eq!(progress(3200, Some(3000)).1, Some(1.0));
+        assert_eq!(progress(1, None), ("1 word".to_string(), None));
+        assert_eq!(thousands(1234567), "1,234,567");
+        let mut p = Passage::new("Genesis 1:1-5", None);
+        p.word_goal = Some(2500);
+        let again: Passage = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+        assert_eq!(again.word_goal, Some(2500));
     }
 
     #[test]

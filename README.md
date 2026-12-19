@@ -476,7 +476,8 @@ The file is shown as it is written. A heading keeps its `#`, greyed back, and
 is set bold; a list keeps its bullets; emphasis is drawn, and its markers go
 out of sight until the caret comes to them. The word count is at the
 bottom right of the page: the words to be said, headings and frontmatter left
-out.
+out. Give the sermon a **Length** in its details, in words, and a bar beside
+the count fills as the sermon nears it.
 
 | Key | Does |
 | --- | --- |

@@ -82,6 +82,7 @@ button.oma-step-near:hover { opacity: 0.7; }
 button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 5px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.oma-wordcount progressbar trough, .oma-wordcount progressbar progress { min-height: 6px; border-radius: 3px; }
 .oma-wordcount { font-family: 'IBM Plex Mono', monospace; font-size: 10.5pt; padding: 3px 10px; border-radius: 8px; background-color: alpha(@window_bg_color, 0.85); color: alpha(@window_fg_color, 0.8); }
 .oma-beside { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
 .oma-home-title { font-size: 26pt; font-weight: 800; }
@@ -195,6 +196,10 @@ pub struct App {
     write_size: Cell<f64>,
     write_css: gtk::CssProvider,
     word_count: gtk::Label,
+    word_bar: gtk::ProgressBar,
+    word_box: gtk::Box,
+    /// How many words the open sermon is meant to run to.
+    word_goal: Cell<Option<u32>>,
     doc_scroll: gtk::ScrolledWindow,
     /// The outline, or what is set beside a sermon, at the page's left.
     side_stack: gtk::Stack,
@@ -353,14 +358,22 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     details_bar.set_visible(false);
     // How long the sermon is, in the corner, as a writing page says it.
     let word_count = gtk::Label::new(None);
-    word_count.add_css_class("oma-wordcount");
-    word_count.set_halign(gtk::Align::End);
-    word_count.set_valign(gtk::Align::End);
-    word_count.set_margin_end(16);
-    word_count.set_margin_bottom(10);
-    word_count.set_can_target(false);
-    word_count.set_visible(false);
-    doc_overlay.add_overlay(&word_count);
+    // And how far along it is, when the sermon was given a length.
+    let word_bar = gtk::ProgressBar::new();
+    word_bar.set_size_request(150, -1);
+    word_bar.set_valign(gtk::Align::Center);
+    word_bar.set_visible(false);
+    let word_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    word_box.append(&word_bar);
+    word_box.append(&word_count);
+    word_box.add_css_class("oma-wordcount");
+    word_box.set_halign(gtk::Align::End);
+    word_box.set_valign(gtk::Align::End);
+    word_box.set_margin_end(16);
+    word_box.set_margin_bottom(10);
+    word_box.set_can_target(false);
+    word_box.set_visible(false);
+    doc_overlay.add_overlay(&word_box);
 
     // What is set beside a sermon: the passage in the writer's own English,
     // or in its own language, or the notes on it.
@@ -646,6 +659,9 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         write_size: Cell::new(wstate.write_size.unwrap_or(WRITE_SIZE)),
         write_css: gtk::CssProvider::new(),
         word_count: word_count.clone(),
+        word_bar: word_bar.clone(),
+        word_box: word_box.clone(),
+        word_goal: Cell::new(None),
         doc_scroll: doc_scroll.clone(),
         side_stack: side_stack.clone(),
         beside_btn: beside_btn.clone(),
@@ -4735,7 +4751,7 @@ impl App {
             self.view.set_left_margin(12);
             self.view.set_right_margin(36);
         }
-        self.word_count.set_visible(on);
+        self.word_box.set_visible(on);
         self.beside_btn.set_visible(on);
         self.side_stack.set_visible_child_name(if on { "beside" } else { "outline" });
         match passage {
@@ -4820,8 +4836,15 @@ impl App {
             }
         }
         self.loading.set(was);
-        let words = crate::writer::word_count(&text);
-        self.word_count.set_text(&format!("{words} {}", if words == 1 { "word" } else { "words" }));
+        self.show_word_count(crate::writer::word_count(&text));
+    }
+
+    /// Say how long the sermon is, and how far towards the length set for it.
+    fn show_word_count(&self, words: usize) {
+        let (said, along) = passage::progress(words, self.word_goal.get());
+        self.word_count.set_text(&said);
+        self.word_bar.set_visible(along.is_some());
+        self.word_bar.set_fraction(along.unwrap_or(0.0));
     }
 
     /// Make a change to the sermon as one edit, so one undo takes it back.
@@ -5346,6 +5369,10 @@ impl App {
             .and_then(|p| passage::folder_of(p))
             .and_then(|dir| Passage::load(&dir));
         self.details_bar.set_visible(sermon.is_some());
+        self.word_goal.set(sermon.as_ref().and_then(|s| s.word_goal));
+        if self.writing.get() {
+            self.show_word_count(crate::writer::word_count(&self.text()));
+        }
         let Some(sermon) = sermon else { return };
         let said = sermon.details();
         if let Some(label) = self.details_bar.child().and_downcast::<gtk::Label>() {
@@ -5383,6 +5410,14 @@ impl App {
             .placeholder_text("Separated by commas — creation, sabbath")
             .build();
         column.append(&tags);
+
+        column.append(&caption("Length"));
+        let goal = gtk::Entry::builder()
+            .text(found.word_goal.map(|n| passage::thousands(n as usize)).unwrap_or_default())
+            .placeholder_text("How many words it should run to — 3,000")
+            .input_purpose(gtk::InputPurpose::Number)
+            .build();
+        column.append(&goal);
 
         column.append(&caption("Preached"));
         let dlg = adw::AlertDialog::new(
@@ -5573,6 +5608,7 @@ impl App {
                 })
                 .collect();
             current.set_details(&series.text(), passage::read_tags(&tags.text()), preached);
+            current.word_goal = passage::read_goal(&goal.text());
             match current.save(&dir) {
                 Ok(()) => {
                     me.refresh_library();
