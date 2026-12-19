@@ -839,6 +839,76 @@ impl Diagram {
         }
     }
 
+    // ---- several things at once -------------------------------------------
+
+    /// The lines any part of which lies inside a box, whichever way round
+    /// its corners are given.
+    pub fn lines_in(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<String> {
+        let (left, right) = (x1.min(x2), x1.max(x2));
+        let (top, bottom) = (y1.min(y2), y1.max(y2));
+        self.lines
+            .iter()
+            .filter(|l| crosses_box((l.x1, l.y1, l.x2, l.y2), (left, top, right, bottom)))
+            .map(|l| l.id.clone())
+            .collect()
+    }
+
+    /// These lines and everything hanging off them, each once.
+    fn carried(&self, lines: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in lines {
+            for one in std::iter::once(id.clone()).chain(self.descendants(id)) {
+                if !out.contains(&one) {
+                    out.push(one);
+                }
+            }
+        }
+        out
+    }
+
+    /// Before a group is moved, let go of whatever holds part of it and is
+    /// not coming too. What is held within the group stays held.
+    pub fn loosen_group(&mut self, lines: &[String], labels: &[String]) {
+        let moving = self.carried(lines);
+        for id in lines {
+            let outside = self
+                .line(id)
+                .and_then(|l| l.joint.as_ref())
+                .is_some_and(|j| !moving.contains(&j.host));
+            if outside {
+                self.free_line(id);
+            }
+        }
+        for id in labels {
+            let outside = self
+                .label(id)
+                .and_then(|l| l.rest.as_ref())
+                .is_some_and(|r| !moving.contains(&r.host));
+            if outside {
+                self.free_label(id);
+            }
+        }
+    }
+
+    /// Move a group: its lines with all they carry, and those of its words
+    /// that sit on no line. A word on a line goes where its line goes.
+    pub fn shift_group(&mut self, lines: &[String], labels: &[String], dx: f64, dy: f64) {
+        for id in self.carried(lines) {
+            if let Some(line) = self.line_mut(&id) {
+                line.x1 += dx;
+                line.y1 += dy;
+                line.x2 += dx;
+                line.y2 += dy;
+            }
+        }
+        for id in labels {
+            if let Some(label) = self.label_mut(id).filter(|l| l.rest.is_none()) {
+                label.x += dx;
+                label.y += dy;
+            }
+        }
+    }
+
     /// After a line has been dragged, hold it to whatever it came to rest
     /// against — or let it go if it came to rest against nothing.
     ///
@@ -1580,6 +1650,28 @@ const AT_END: f64 = 3.0;
 /// The most empty room left between one part of a drawing and the next below.
 const BAND: f64 = 30.0;
 
+/// Does any part of a segment lie inside a box given as left, top, right,
+/// bottom? The segment is cut down to the box a side at a time; if nothing
+/// of it is left, it does not.
+pub fn crosses_box(seg: (f64, f64, f64, f64), bounds: (f64, f64, f64, f64)) -> bool {
+    let (x1, y1, x2, y2) = seg;
+    let (left, top, right, bottom) = bounds;
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    let (mut from, mut to) = (0.0_f64, 1.0_f64);
+    for (p, q) in [(-dx, x1 - left), (dx, right - x1), (-dy, y1 - top), (dy, bottom - y1)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            from = from.max(q / p);
+        } else {
+            to = to.min(q / p);
+        }
+    }
+    from <= to
+}
+
 /// Where an end goes when it may only move one way from where it stood:
 /// across if the pointer has gone further across, otherwise up or down. The
 /// other measure stays exactly what it was.
@@ -1788,6 +1880,65 @@ mod tests {
             once.dedup();
             assert_eq!(once.len(), names.len(), "{}", source.title());
         }
+    }
+
+    #[test]
+    fn a_box_takes_every_line_it_touches() {
+        let mut d = Diagram::new("John 1:1");
+        let base = d.add_line(Preset::Base, 200.0, 200.0); // (110,200)-(290,200)
+        let far = d.add_line(Preset::Base, 200.0, 600.0);
+        let slant = d.add_line(Preset::Slant, 400.0, 100.0); // (400,100)-(424,136)
+
+        // Wholly inside, and dragged from the bottom right to the top left.
+        assert_eq!(d.lines_in(300.0, 250.0, 100.0, 150.0), vec![base.clone()]);
+        // Only passing through: neither end is in the box.
+        assert_eq!(d.lines_in(180.0, 190.0, 220.0, 210.0), vec![base.clone()]);
+        // A slant whose own box overlaps, but which does not itself cross.
+        assert!(d.lines_in(415.0, 100.0, 424.0, 110.0).is_empty());
+        assert_eq!(d.lines_in(405.0, 105.0, 415.0, 125.0), vec![slant.clone()]);
+        assert_eq!(d.lines_in(0.0, 0.0, 1000.0, 1000.0), vec![base, far, slant]);
+        assert!(d.lines_in(0.0, 0.0, 50.0, 50.0).is_empty());
+    }
+
+    #[test]
+    fn a_group_moves_together_and_lets_go_only_of_what_stays_behind() {
+        let (mut d, base, divider, slant) = clause();
+        let word = d.add_free_label("x", 500.0, 500.0);
+        let sitting = d.add_free_label("on", 0.0, 0.0);
+        d.set_rest(&sitting, &base, 0.5);
+
+        // The base and what it holds, and a loose word: nothing is let go,
+        // and what is held is moved once and not twice.
+        let before = d.clone();
+        let lines = vec![base.clone(), divider.clone()];
+        let labels = vec![word.clone(), sitting.clone()];
+        d.loosen_group(&lines, &labels);
+        assert_eq!(d, before);
+        d.shift_group(&lines, &labels, 30.0, -10.0);
+        for id in [&base, &divider, &slant] {
+            let (was, now) = (before.line(id).unwrap(), d.line(id).unwrap());
+            assert_eq!((now.x1 - was.x1, now.y1 - was.y1), (30.0, -10.0), "{id}");
+            assert_eq!(now.joint, was.joint);
+        }
+        assert_eq!((d.label(&word).unwrap().x, d.label(&word).unwrap().y), (530.0, 490.0));
+        assert!(d.label(&sitting).unwrap().rest.is_some(), "still on its line");
+        let again = d.clone();
+        d.reconcile();
+        assert_eq!(d, again, "every joint still true");
+
+        // The divider and the word on the base, without the base: both come
+        // away from it, and the base stays where it is.
+        let lines = vec![divider.clone()];
+        let labels = vec![sitting.clone()];
+        let (ax, ay, _) = d.anchor_of(d.label(&sitting).unwrap());
+        d.loosen_group(&lines, &labels);
+        d.shift_group(&lines, &labels, 0.0, 100.0);
+        assert!(d.line(&divider).unwrap().joint.is_none());
+        assert!(d.line(&slant).unwrap().joint.is_some());
+        assert_eq!(d.line(&base).unwrap().y1, again.line(&base).unwrap().y1);
+        let l = d.label(&sitting).unwrap();
+        assert!(l.rest.is_none());
+        assert_eq!((l.x, l.y), (ax, ay + 100.0));
     }
 
     #[test]

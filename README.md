@@ -397,6 +397,13 @@ left.
 A stroke is moved by its middle and resized by either end. A stroke put down
 against another takes hold of it and moves with it afterwards.
 
+Drag across empty canvas to draw a box, and everything it touches — strokes and
+words — is selected together; `Ctrl+A` selects all there is. Drag any one of
+them and they all move. What is joined within the selection stays joined; what
+was held by something left behind lets go of it. **Remove**, `Delete` and
+**Detach** act on the whole selection, and `Esc` or a click on empty canvas
+drops it.
+
 Click a stroke or a word with the other mouse button (two fingers on a
 trackpad) for **Detach**, which lets go of whatever it is attached to and leaves
 it where it is, and **Remove**. Zoom is in the corner of the canvas; pinching, or

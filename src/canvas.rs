@@ -48,6 +48,12 @@ enum Drag {
     /// An end being pulled, and where it stood when the pull began, which is
     /// what holding Shift keeps it level or plumb with.
     MoveEnd { id: String, end: End, from: (f64, f64) },
+    /// A box being drawn over empty canvas, to select whatever it touches.
+    Band { from: (f64, f64), to: (f64, f64) },
+    /// Everything selected being moved at once. `gripped` is whether it has
+    /// moved yet: only then is it let go of by what is not coming too, so a
+    /// click on a group changes nothing.
+    MoveGroup { at: (f64, f64), gripped: bool },
 }
 
 /// Where a label was drawn: its id and the box around it, in the diagram's own
@@ -72,6 +78,9 @@ pub struct Canvas {
     /// pointer.
     rects: Measured,
     sel: Rc<RefCell<Option<Sel>>>,
+    /// Several things selected at once, by a box drawn round them. Empty
+    /// while one thing or nothing is selected.
+    group: Rc<RefCell<Vec<Sel>>>,
     /// A palette stroke waiting for somewhere to go.
     armed: Rc<Cell<Option<Preset>>>,
     drag: Rc<RefCell<Drag>>,
@@ -97,6 +106,7 @@ impl Canvas {
         let doc: Rc<RefCell<Option<Diagram>>> = Rc::new(RefCell::new(None));
         let rects = Rc::new(RefCell::new(Vec::new()));
         let sel: Rc<RefCell<Option<Sel>>> = Rc::new(RefCell::new(None));
+        let group: Rc<RefCell<Vec<Sel>>> = Rc::new(RefCell::new(Vec::new()));
         let armed: Rc<Cell<Option<Preset>>> = Rc::new(Cell::new(None));
         let drag = Rc::new(RefCell::new(Drag::None));
         let on_change: OnChange = Rc::new(RefCell::new(None));
@@ -319,6 +329,7 @@ impl Canvas {
             doc: doc.clone(),
             rects: rects.clone(),
             sel: sel.clone(),
+            group: group.clone(),
             armed: armed.clone(),
             drag: drag.clone(),
             on_change: on_change.clone(),
@@ -381,6 +392,7 @@ impl Canvas {
             doc: self.doc.clone(),
             rects: self.rects.clone(),
             sel: self.sel.clone(),
+            group: self.group.clone(),
             armed: self.armed.clone(),
             drag: self.drag.clone(),
             on_change: self.on_change.clone(),
@@ -416,6 +428,7 @@ impl Canvas {
         h.checkpoint();
         *self.doc.borrow_mut() = Some(diagram);
         *self.sel.borrow_mut() = None;
+        self.group.borrow_mut().clear();
         h.refill_bank();
         h.changed();
     }
@@ -429,6 +442,7 @@ impl Canvas {
         self.handle().set_zoom(1.0);
         self.rtl.set(rtl);
         *self.sel.borrow_mut() = None;
+        self.group.borrow_mut().clear();
         *self.history.borrow_mut() = History::default();
         self.resync.set_visible(diagram.source.is_some());
         *self.doc.borrow_mut() = Some(diagram);
@@ -474,6 +488,7 @@ impl Canvas {
     pub fn clear(&self) {
         *self.doc.borrow_mut() = None;
         *self.sel.borrow_mut() = None;
+        self.group.borrow_mut().clear();
         *self.history.borrow_mut() = History::default();
         self.handle().refill_bank();
         self.area.queue_draw();
@@ -483,6 +498,8 @@ impl Canvas {
         let doc = self.doc.clone();
         let rects = self.rects.clone();
         let sel = self.sel.clone();
+        let group = self.group.clone();
+        let drag = self.drag.clone();
         let zoom = self.zoom.clone();
         self.area.set_draw_func(move |area, cr, _w, _h| {
             let scale = zoom.get();
@@ -494,9 +511,12 @@ impl Canvas {
             };
             let fg = area.color();
             let sel = sel.borrow();
+            let group = group.borrow();
 
             for line in &d.lines {
-                let chosen = sel.as_ref() == Some(&Sel::Line(line.id.clone()));
+                let me = Sel::Line(line.id.clone());
+                let alone = sel.as_ref() == Some(&me);
+                let chosen = alone || group.contains(&me);
                 cr.set_source_rgba(
                     fg.red() as f64,
                     fg.green() as f64,
@@ -512,7 +532,9 @@ impl Canvas {
                 cr.line_to(line.x2, line.y2);
                 let _ = cr.stroke();
 
-                if chosen {
+                // Ends are pulled one stroke at a time, so only a stroke
+                // selected alone shows them.
+                if alone {
                     cr.set_dash(&[], 0.0);
                     for (hx, hy) in [(line.x1, line.y1), (line.x2, line.y2)] {
                         cr.rectangle(hx - 3.5, hy - 3.5, 7.0, 7.0);
@@ -545,7 +567,8 @@ impl Canvas {
                 if angle != 0.0 {
                     cr.rotate(angle);
                 }
-                if sel.as_ref() == Some(&Sel::Label(label.id.clone())) {
+                let me = Sel::Label(label.id.clone());
+                if sel.as_ref() == Some(&me) || group.contains(&me) {
                     cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.14);
                     cr.rectangle(ox - 3.0, oy - 1.0, w as f64 + 6.0, h as f64 + 2.0);
                     let _ = cr.fill();
@@ -567,6 +590,20 @@ impl Canvas {
                 ));
             }
             *rects.borrow_mut() = measured;
+
+            // The box being drawn round things, over everything else.
+            if let Drag::Band { from, to } = &*drag.borrow() {
+                let (x, y) = (from.0.min(to.0), from.1.min(to.1));
+                let (w, h) = ((from.0 - to.0).abs(), (from.1 - to.1).abs());
+                cr.rectangle(x, y, w, h);
+                cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.07);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.55);
+                cr.set_line_width(1.0 / scale);
+                cr.set_dash(&[4.0 / scale, 3.0 / scale], 0.0);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
         });
     }
 
@@ -643,15 +680,15 @@ impl Canvas {
             let sel = match c.pick(px, py) {
                 Drag::MoveLabel { id, .. } => Sel::Label(id),
                 Drag::MoveLine { id, .. } | Drag::MoveEnd { id, .. } => Sel::Line(id),
-                Drag::None => return,
+                _ => return,
             };
             g.set_state(gtk::EventSequenceState::Claimed);
-            let held = match &sel {
-                Sel::Line(id) | Sel::Label(id) => {
-                    c.doc.borrow().as_ref().is_some_and(|d| d.is_held(id))
-                }
-            };
-            *c.sel.borrow_mut() = Some(sel);
+            // On one of several selected, the menu is for all of them.
+            if !c.group.borrow().contains(&sel) {
+                *c.sel.borrow_mut() = Some(sel);
+                c.group.borrow_mut().clear();
+            }
+            let held = c.any_held();
             c.sync_detach();
             c.area.queue_draw();
 
@@ -714,11 +751,13 @@ impl Canvas {
                         let id = d.add_free_label(sign, x, y);
                         *c.drag.borrow_mut() = Drag::MoveLabel { id: id.clone(), at: (x, y) };
                         *c.sel.borrow_mut() = Some(Sel::Label(id));
+                        c.group.borrow_mut().clear();
                     }
                     None => {
                         let id = d.add_line(preset, x, y);
                         *c.drag.borrow_mut() = Drag::MoveLine { id: id.clone(), at: (x, y) };
                         *c.sel.borrow_mut() = Some(Sel::Line(id));
+                        c.group.borrow_mut().clear();
                     }
                 }
                 drop(held);
@@ -726,15 +765,26 @@ impl Canvas {
                 return;
             }
             let job = c.pick(x, y);
-            if !matches!(job, Drag::None) {
-                c.checkpoint();
-            }
-            *c.drag.borrow_mut() = job;
-            *c.sel.borrow_mut() = match &*c.drag.borrow() {
+            let picked = match &job {
                 Drag::MoveLabel { id, .. } => Some(Sel::Label(id.clone())),
                 Drag::MoveLine { id, .. } | Drag::MoveEnd { id, .. } => Some(Sel::Line(id.clone())),
-                Drag::None => None,
+                _ => None,
             };
+            // Taking hold of one of several selected moves them all.
+            if picked.as_ref().is_some_and(|p| c.group.borrow().contains(p)) {
+                c.checkpoint();
+                *c.drag.borrow_mut() = Drag::MoveGroup { at: (x, y), gripped: false };
+                return;
+            }
+            // On empty canvas, a box is drawn round what is wanted.
+            if picked.is_none() {
+                *c.drag.borrow_mut() = Drag::Band { from: (x, y), to: (x, y) };
+            } else {
+                c.checkpoint();
+                *c.drag.borrow_mut() = job;
+            }
+            *c.sel.borrow_mut() = picked;
+            c.group.borrow_mut().clear();
             c.sync_detach();
             c.area.queue_draw();
         });
@@ -753,6 +803,17 @@ impl Canvas {
                 let Some(d) = held.as_mut() else { return };
                 match job {
                     Drag::None => return,
+                    Drag::Band { from, .. } => {
+                        *c.drag.borrow_mut() = Drag::Band { from, to: (px, py) };
+                    }
+                    Drag::MoveGroup { at, gripped } => {
+                        let (lines, labels) = c.grouped();
+                        if !gripped {
+                            d.loosen_group(&lines, &labels);
+                        }
+                        d.shift_group(&lines, &labels, px - at.0, py - at.1);
+                        *c.drag.borrow_mut() = Drag::MoveGroup { at: (px, py), gripped: true };
+                    }
                     Drag::MoveLabel { id, at } => {
                         // A word on a stroke slides along it, so a small drag
                         // adjusts its place rather than tearing it off. Pull
@@ -826,6 +887,45 @@ impl Canvas {
         gesture.connect_drag_end(move |g, _, _| {
             let job = c.drag.borrow().clone();
             *c.drag.borrow_mut() = Drag::None;
+            match &job {
+                // Whatever the box touched is selected: one thing as one
+                // thing always is, more than one as a group.
+                Drag::Band { from, to } => {
+                    let (left, right) = (from.0.min(to.0), from.0.max(to.0));
+                    let (top, bottom) = (from.1.min(to.1), from.1.max(to.1));
+                    let mut found: Vec<Sel> = Vec::new();
+                    // A click that went nowhere is a click, and selects nothing.
+                    if right - left > 2.0 || bottom - top > 2.0 {
+                        if let Some(d) = c.doc.borrow().as_ref() {
+                            found.extend(d.lines_in(left, top, right, bottom).into_iter().map(Sel::Line));
+                        }
+                        for (id, rx, ry, rw, rh) in c.rects.borrow().iter() {
+                            if *rx <= right && rx + rw >= left && *ry <= bottom && ry + rh >= top {
+                                found.push(Sel::Label(id.clone()));
+                            }
+                        }
+                    }
+                    if found.len() == 1 {
+                        *c.sel.borrow_mut() = found.pop();
+                    } else {
+                        *c.sel.borrow_mut() = None;
+                        *c.group.borrow_mut() = found;
+                    }
+                    c.sync_detach();
+                    c.area.queue_draw();
+                    return;
+                }
+                // A group is put down where it is let go. It takes hold of
+                // nothing: which of its strokes should, against what, is
+                // not something to guess for a dozen at once.
+                Drag::MoveGroup { gripped, .. } => {
+                    if *gripped {
+                        c.changed();
+                    }
+                    return;
+                }
+                _ => {}
+            }
             // Holding Ctrl puts something down without it taking hold, for
             // when the stroke you want is next to the one that would catch it.
             let loose = g
@@ -840,7 +940,7 @@ impl Canvas {
                             d.free_line(id);
                         }
                         Drag::MoveLabel { id, .. } => d.free_label(id),
-                        Drag::None => return,
+                        _ => return,
                     }
                     drop(held);
                     c.changed();
@@ -856,7 +956,7 @@ impl Canvas {
                             d.settle_label(id, SNAP);
                         }
                     }
-                    Drag::None => return,
+                    _ => return,
                 }
             }
             c.changed();
@@ -875,8 +975,12 @@ impl Canvas {
             } else if key == gdk::Key::Delete || key == gdk::Key::BackSpace {
                 c.delete_selected();
                 glib::Propagation::Stop
+            } else if ctrl && (key == gdk::Key::a || key == gdk::Key::A) {
+                c.select_all();
+                glib::Propagation::Stop
             } else if key == gdk::Key::Escape {
                 *c.sel.borrow_mut() = None;
+                c.group.borrow_mut().clear();
                 c.sync_detach();
                 c.area.queue_draw();
                 glib::Propagation::Stop
@@ -908,6 +1012,7 @@ impl Canvas {
             match placed {
                 Some(id) => {
                     *c.sel.borrow_mut() = Some(Sel::Label(id));
+                    c.group.borrow_mut().clear();
                     c.refill_bank();
                     c.changed();
                     true
@@ -927,6 +1032,9 @@ struct Handle {
     doc: Rc<RefCell<Option<Diagram>>>,
     rects: Measured,
     sel: Rc<RefCell<Option<Sel>>>,
+    /// Several things selected at once, by a box drawn round them. Empty
+    /// while one thing or nothing is selected.
+    group: Rc<RefCell<Vec<Sel>>>,
     armed: Rc<Cell<Option<Preset>>>,
     drag: Rc<RefCell<Drag>>,
     on_change: OnChange,
@@ -968,6 +1076,7 @@ impl Handle {
         *self.doc.borrow_mut() = Some(then);
         // Whatever was selected may not be there any more.
         *self.sel.borrow_mut() = None;
+        self.group.borrow_mut().clear();
         self.refill_bank();
         self.changed();
     }
@@ -1092,50 +1201,103 @@ impl Handle {
     /// clear of its host does this too, but not when another stroke is right
     /// there to catch it — which is exactly when a mistake gets made.
     fn detach_selected(&self) {
-        let Some(sel) = self.sel.borrow().clone() else { return };
+        let chosen = self.chosen();
+        if chosen.is_empty() {
+            return;
+        }
         self.checkpoint();
         let freed = {
             let mut held = self.doc.borrow_mut();
             let Some(d) = held.as_mut() else { return };
-            match &sel {
-                Sel::Line(id) => d.free_line(id),
-                Sel::Label(id) => {
-                    let was = d.is_held(id);
-                    d.free_label(id);
-                    was
-                }
+            let mut any = false;
+            for sel in &chosen {
+                any |= match sel {
+                    Sel::Line(id) => d.free_line(id),
+                    Sel::Label(id) => {
+                        let was = d.is_held(id);
+                        d.free_label(id);
+                        was
+                    }
+                };
             }
+            any
         };
         if freed {
             self.changed();
         }
     }
 
+    /// What is selected, whether one thing or several.
+    fn chosen(&self) -> Vec<Sel> {
+        let group = self.group.borrow();
+        if group.is_empty() {
+            self.sel.borrow().iter().cloned().collect()
+        } else {
+            group.clone()
+        }
+    }
+
+    /// The group, as the lines in it and the words in it.
+    fn grouped(&self) -> (Vec<String>, Vec<String>) {
+        let (mut lines, mut labels) = (Vec::new(), Vec::new());
+        for sel in self.group.borrow().iter() {
+            match sel {
+                Sel::Line(id) => lines.push(id.clone()),
+                Sel::Label(id) => labels.push(id.clone()),
+            }
+        }
+        (lines, labels)
+    }
+
+    fn select_all(&self) {
+        let all: Vec<Sel> = match self.doc.borrow().as_ref() {
+            Some(d) => d
+                .lines
+                .iter()
+                .map(|l| Sel::Line(l.id.clone()))
+                .chain(d.labels.iter().map(|l| Sel::Label(l.id.clone())))
+                .collect(),
+            None => return,
+        };
+        *self.sel.borrow_mut() = None;
+        *self.group.borrow_mut() = all;
+        self.sync_detach();
+        self.area.queue_draw();
+    }
+
+    /// Is anything selected held by something?
+    fn any_held(&self) -> bool {
+        let held = self.doc.borrow();
+        let Some(d) = held.as_ref() else { return false };
+        self.chosen().iter().any(|sel| match sel {
+            Sel::Line(id) | Sel::Label(id) => d.is_held(id),
+        })
+    }
+
     /// The Detach button is live only when there is something to let go of.
     fn sync_detach(&self) {
-        let live = match self.sel.borrow().as_ref() {
-            None => false,
-            Some(Sel::Line(id)) | Some(Sel::Label(id)) => self
-                .doc
-                .borrow()
-                .as_ref()
-                .is_some_and(|d| d.is_held(id)),
-        };
-        self.detach.set_sensitive(live);
+        self.detach.set_sensitive(self.any_held());
     }
 
     fn delete_selected(&self) {
-        let Some(sel) = self.sel.borrow_mut().take() else { return };
+        let chosen = self.chosen();
+        if chosen.is_empty() {
+            return;
+        }
+        *self.sel.borrow_mut() = None;
+        self.group.borrow_mut().clear();
         self.checkpoint();
         {
             let mut held = self.doc.borrow_mut();
             let Some(d) = held.as_mut() else { return };
-            match sel {
-                Sel::Label(id) => {
-                    d.remove_label(&id);
-                }
-                Sel::Line(id) => {
-                    d.remove_line(&id);
+            for sel in chosen {
+                match sel {
+                    Sel::Label(id) => {
+                        d.remove_label(&id);
+                    }
+                    Sel::Line(id) => {
+                        d.remove_line(&id);
+                    }
                 }
             }
         }
@@ -1176,6 +1338,7 @@ impl Handle {
                     d.add_free_label(text, 260.0, 120.0)
                 };
                 *me.sel.borrow_mut() = Some(Sel::Label(id));
+                me.group.borrow_mut().clear();
                 me.changed();
                 popover.popdown();
             }
