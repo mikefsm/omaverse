@@ -318,6 +318,198 @@ const GREEK_ONLY: &[(&str, &[&str])] = &[
     ("BelOG", &["belandthedragon", "bel"]),
 ];
 
+/// What the books are called, in the order of `BOOKS`.
+const BOOK_NAMES: [&str; 66] = [
+    "Genesis", "Exodus", "Leviticus", "Numbers", "Deuteronomy", "Joshua", "Judges", "Ruth",
+    "1 Samuel", "2 Samuel", "1 Kings", "2 Kings", "1 Chronicles", "2 Chronicles", "Ezra",
+    "Nehemiah", "Esther", "Job", "Psalms", "Proverbs", "Ecclesiastes", "Song of Songs", "Isaiah",
+    "Jeremiah", "Lamentations", "Ezekiel", "Daniel", "Hosea", "Joel", "Amos", "Obadiah", "Jonah",
+    "Micah", "Nahum", "Habakkuk", "Zephaniah", "Haggai", "Zechariah", "Malachi", "Matthew",
+    "Mark", "Luke", "John", "Acts", "Romans", "1 Corinthians", "2 Corinthians", "Galatians",
+    "Ephesians", "Philippians", "Colossians", "1 Thessalonians", "2 Thessalonians", "1 Timothy",
+    "2 Timothy", "Titus", "Philemon", "Hebrews", "James", "1 Peter", "2 Peter", "1 John",
+    "2 John", "3 John", "Jude", "Revelation",
+];
+
+/// A whole text that can be read through: the Greek New Testament, the
+/// Hebrew Bible, or the Septuagint's translation of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Corpus {
+    GreekNt,
+    Hebrew,
+    Septuagint,
+}
+
+/// What reading through a text needs to know about the whole of it: how
+/// often each dictionary form occurs, and how many verses each chapter has.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Index {
+    pub counts: std::collections::HashMap<String, u32>,
+    /// For each book, by name, the last verse of each of its chapters.
+    pub chapters: Vec<(String, Vec<u16>)>,
+}
+
+impl Index {
+    pub fn chapters_of(&self, book: &str) -> &[u16] {
+        self.chapters.iter().find(|(b, _)| b == book).map(|(_, c)| c.as_slice()).unwrap_or(&[])
+    }
+
+    fn write(&self) -> String {
+        let mut out = String::new();
+        for (book, chapters) in &self.chapters {
+            let verses: Vec<String> = chapters.iter().map(|v| v.to_string()).collect();
+            out.push_str(&format!("c\t{book}\t{}\n", verses.join(" ")));
+        }
+        let mut counts: Vec<(&String, &u32)> = self.counts.iter().collect();
+        counts.sort();
+        for (lemma, count) in counts {
+            out.push_str(&format!("l\t{lemma}\t{count}\n"));
+        }
+        out
+    }
+
+    fn read(text: &str) -> Index {
+        let mut index = Index::default();
+        for line in text.lines() {
+            let cells: Vec<&str> = line.split('\t').collect();
+            match cells.as_slice() {
+                ["c", book, verses] => index.chapters.push((
+                    book.to_string(),
+                    verses.split(' ').filter_map(|v| v.parse().ok()).collect(),
+                )),
+                ["l", lemma, count] => {
+                    if let Ok(count) = count.parse() {
+                        index.counts.insert(lemma.to_string(), count);
+                    }
+                }
+                _ => {}
+            }
+        }
+        index
+    }
+}
+
+impl Corpus {
+    pub fn all() -> [Corpus; 3] {
+        [Corpus::GreekNt, Corpus::Hebrew, Corpus::Septuagint]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Corpus::GreekNt => "Greek New Testament",
+            Corpus::Hebrew => "Hebrew Bible",
+            Corpus::Septuagint => "Septuagint",
+        }
+    }
+
+    /// What it is called in a file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Corpus::GreekNt => "greek-nt",
+            Corpus::Hebrew => "hebrew",
+            Corpus::Septuagint => "septuagint",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Corpus> {
+        Corpus::all().into_iter().find(|c| c.key() == key)
+    }
+
+    pub fn language(self) -> Language {
+        match self {
+            Corpus::Hebrew => Language::Hebrew,
+            _ => Language::Greek,
+        }
+    }
+
+    /// Where its books are in `BOOKS`.
+    fn span(self) -> std::ops::Range<usize> {
+        match self {
+            Corpus::GreekNt => 39..66,
+            _ => 0..39,
+        }
+    }
+
+    /// Its books, in the order a Bible prints them.
+    pub fn books(self) -> Vec<&'static str> {
+        BOOK_NAMES[self.span()].to_vec()
+    }
+
+    /// The files it is read from.
+    pub fn parts(self) -> Vec<&'static Part> {
+        match self {
+            Corpus::GreekNt => vec![&PARTS[4], &PARTS[5]],
+            Corpus::Hebrew => vec![&PARTS[0], &PARTS[1], &PARTS[2], &PARTS[3]],
+            Corpus::Septuagint => vec![&PARTS[LXX]],
+        }
+    }
+
+    /// Those of its files that have not been fetched.
+    pub fn missing(self) -> Vec<&'static Part> {
+        self.parts().into_iter().filter(|p| !p.local().exists()).collect()
+    }
+
+    /// The words of a passage, asked for as an English Bible numbers it.
+    pub fn read(self, reference: &str) -> Result<Vec<Sourced>, String> {
+        let found = lookup(reference, self.language()).map_err(|e| e.explain())?;
+        let data = std::fs::read_to_string(found.part.local()).map_err(|e| e.to_string())?;
+        Ok(found.read(&data))
+    }
+
+    fn index_file(self) -> PathBuf {
+        texts_dir().join(format!("{}.index.tsv", self.key()))
+    }
+
+    /// The index of the whole text. Made by reading all of it, which takes a
+    /// moment, so it is kept beside the text once made.
+    pub fn index(self) -> std::io::Result<Index> {
+        if let Ok(kept) = std::fs::read_to_string(self.index_file()) {
+            let index = Index::read(&kept);
+            if !index.chapters.is_empty() {
+                return Ok(index);
+            }
+        }
+        let mut index = Index::default();
+        let mut held: Option<(usize, String)> = None;
+        for at in self.span() {
+            let (code, part, _) = BOOKS[at];
+            let part = match self {
+                Corpus::Septuagint => LXX,
+                _ => part,
+            };
+            if held.as_ref().map(|(p, _)| *p) != Some(part) {
+                held = Some((part, std::fs::read_to_string(PARTS[part].local())?));
+            }
+            let data = &held.as_ref().expect("just read").1;
+            let all = match self {
+                Corpus::Septuagint => Lookup {
+                    part: &PARTS[LXX],
+                    code: RAHLFS[at],
+                    number: at + 1,
+                    start: (0, 0),
+                    end: (u16::MAX, u16::MAX),
+                },
+                _ => Lookup { part: &PARTS[part], code, number: 0, start: (0, 0), end: (u16::MAX, u16::MAX) },
+            };
+            let mut chapters: Vec<u16> = Vec::new();
+            for word in all.read(data) {
+                *index.counts.entry(word.lemma).or_default() += 1;
+                let chapter = word.chapter as usize;
+                if chapter == 0 {
+                    continue;
+                }
+                if chapters.len() < chapter {
+                    chapters.resize(chapter, 0);
+                }
+                chapters[chapter - 1] = chapters[chapter - 1].max(word.verse);
+            }
+            index.chapters.push((BOOK_NAMES[at].to_string(), chapters));
+        }
+        let _ = crate::atomic_write(&self.index_file(), index.write().as_bytes());
+        Ok(index)
+    }
+}
+
 /// Why a passage cannot be looked up, in words fit to show.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unavailable {
@@ -1372,6 +1564,58 @@ Mat.1.6#11=NKO\tἐγέννησεν (egennēsen)\tbegat\tG1080=V-AAI-3S\tγεν�
             assert_eq!(septuagint_parse(code), said, "{code}");
         }
         assert_eq!(septuagint_parse("Q.ZZ"), "Q.ZZ", "an unknown code is left as it was");
+    }
+
+    #[test]
+    fn an_index_is_written_and_read_back() {
+        let mut index = Index::default();
+        index.counts.insert("λόγος".into(), 330);
+        index.counts.insert("καί".into(), 9000);
+        index.chapters.push(("John".into(), vec![51, 25, 36]));
+        index.chapters.push(("1 John".into(), vec![10]));
+        let back = Index::read(&index.write());
+        assert_eq!(back, index);
+        assert_eq!(back.chapters_of("John"), [51, 25, 36]);
+        assert!(back.chapters_of("Jude").is_empty());
+    }
+
+    #[test]
+    fn each_text_has_its_books() {
+        assert_eq!(Corpus::GreekNt.books().len(), 27);
+        assert_eq!(Corpus::GreekNt.books()[0], "Matthew");
+        assert_eq!(Corpus::Hebrew.books().len(), 39);
+        assert_eq!(Corpus::Septuagint.books()[38], "Malachi");
+        assert_eq!(Corpus::from_key(Corpus::Septuagint.key()), Some(Corpus::Septuagint));
+        // Every name is one the lookup knows.
+        for corpus in Corpus::all() {
+            for book in corpus.books() {
+                assert!(lookup(&format!("{book} 1:1"), corpus.language()).is_ok(), "{book}");
+            }
+        }
+    }
+
+    /// Run by hand: `OMA_TEXTS=dir cargo test index_the_real -- --ignored --nocapture`,
+    /// with XDG_DATA_HOME pointing at a folder holding `omaverse/texts`.
+    #[test]
+    #[ignore]
+    fn index_the_real_texts() {
+        for corpus in Corpus::all() {
+            if !corpus.missing().is_empty() {
+                println!("{}: not fetched", corpus.label());
+                continue;
+            }
+            let _ = std::fs::remove_file(corpus.index_file());
+            let began = std::time::Instant::now();
+            let index = corpus.index().unwrap();
+            let verses: u32 = index.chapters.iter().flat_map(|(_, c)| c).map(|v| *v as u32).sum();
+            println!(
+                "{}: {} lemmas, {} books, {verses} verses, {:?}",
+                corpus.label(),
+                index.counts.len(),
+                index.chapters.len(),
+                began.elapsed()
+            );
+        }
     }
 
     /// Run by hand against the real files, to see which codes are not

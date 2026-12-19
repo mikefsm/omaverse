@@ -59,6 +59,10 @@ button.oma-step-near:hover { opacity: 0.7; }
 button.oma-chip-pick { padding: 3px 10px; min-height: 0; font-weight: normal; }
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 5px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.oma-read-heading { font-weight: 700; opacity: 0.7; }
+.oma-read-panel { padding: 10px 28px 12px 28px; border-top: 1px solid alpha(currentColor, 0.15); }
+.oma-read-word { font-size: 20pt; font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; }
+.oma-read-gloss { font-size: 12pt; }
 .oma-zoom { background: @window_bg_color; border-radius: 8px; opacity: 0.92; }
 .oma-word-entry { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; font-size: 14pt; }
 .oma-group { font-size: 9pt; font-weight: bold; letter-spacing: 0.04em; }
@@ -154,6 +158,10 @@ pub struct App {
     /// The interlinear surface, shown instead of the outline for a sheet.
     grid: WordGrid,
     stepper: Stepper,
+    /// Set while a text is being fetched for reading, so it is asked for once.
+    fetching: Cell<bool>,
+    reader: crate::reader::Reader,
+    planner: crate::planner::Planner,
     sheet: RefCell<Option<Interlinear>>,
     /// The sheet as it was, for undo. A diagram and an outline keep their own.
     sheet_history: RefCell<crate::interlinear::History>,
@@ -318,6 +326,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
 
     let grid = WordGrid::new();
     let stepper = Stepper::new();
+    let reader = crate::reader::Reader::new();
+    let planner = crate::planner::Planner::new();
     let canvas = Canvas::new();
 
     let stack = gtk::Stack::new();
@@ -326,6 +336,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     stack.add_named(&grid.root, Some("interlinear"));
     stack.add_named(&stepper.root, Some("stepper"));
     stack.add_named(&canvas.root, Some("diagram"));
+    stack.add_named(&reader.root, Some("reader"));
+    stack.add_named(&planner.root, Some("plan"));
     stack.set_visible_child_name("empty");
 
     // ---- library sidebar ---------------------------------------------------
@@ -359,7 +371,23 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     sb_header.pack_start(&find_btn);
     let sidebar = adw::ToolbarView::new();
     sidebar.add_top_bar(&sb_header);
-    sidebar.set_content(Some(&lib_scroll));
+    // Reading sits above the documents: it is not one of them.
+    let plan_btn = gtk::Button::builder().label("Reading plan").hexpand(true).build();
+    plan_btn.set_tooltip_text(Some("The next sitting of the reading plan"));
+    let read_btn = gtk::Button::builder().label("Read").hexpand(true).build();
+    read_btn.set_tooltip_text(Some("Read a text where you left off"));
+    let reading_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    reading_bar.set_margin_start(8);
+    reading_bar.set_margin_end(8);
+    reading_bar.set_margin_top(4);
+    reading_bar.set_margin_bottom(6);
+    reading_bar.append(&plan_btn);
+    reading_bar.append(&read_btn);
+    lib_scroll.set_vexpand(true);
+    let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    side_box.append(&reading_bar);
+    side_box.append(&lib_scroll);
+    sidebar.set_content(Some(&side_box));
 
     let split = adw::OverlaySplitView::builder()
         .sidebar(&sidebar)
@@ -498,6 +526,9 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         doc_overlay: doc_overlay.clone(),
         grid,
         stepper,
+        fetching: Cell::new(false),
+        reader,
+        planner,
         sheet: RefCell::new(None),
         sheet_history: RefCell::new(Default::default()),
         canvas,
@@ -604,6 +635,37 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                 area.queue_draw();
             }
         });
+    }
+    {
+        let library = app.cfg.borrow().outline_dir.clone();
+        app.reader.set_library(&library);
+        app.planner.set_library(&library);
+        let a = app.clone();
+        plan_btn.connect_clicked(move |_| a.show_reading(true));
+        let a = app.clone();
+        read_btn.connect_clicked(move |_| {
+            a.reader.resume();
+            a.show_reading(false);
+        });
+        let a = app.clone();
+        app.reader.connect_moved(move || {
+            if a.stack.visible_child_name().as_deref() == Some("reader") {
+                let title = a.reader.title();
+                a.wtitle.set_title(&title);
+                a.window.set_title(Some(&format!("{title} — Omaverse")));
+            }
+        });
+        let a = app.clone();
+        app.reader.connect_back(move || a.show_reading(true));
+        let a = app.clone();
+        app.planner.connect_open(move |corpus, passage| {
+            a.reader.open_passage(corpus, &passage);
+            a.show_reading(false);
+        });
+        let a = app.clone();
+        app.reader.connect_fetch(move |corpus| a.fetch_corpus(corpus));
+        let a = app.clone();
+        app.planner.connect_fetch(move |corpus| a.fetch_corpus(corpus));
     }
     {
         let a = app.clone();
@@ -1122,6 +1184,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                 a.dirty_state.set(false);
                 a.save_state();
             }
+            a.reader.save();
             glib::ControlFlow::Continue
         });
     }
@@ -1130,6 +1193,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         window.connect_close_request(move |_| {
             a.save_doc();
             a.save_state();
+            a.reader.save();
             a.save_window_state();
             glib::Propagation::Proceed
         });
@@ -4049,9 +4113,18 @@ impl App {
         let me = self.clone();
         dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |res| {
             if let Some(dir) = res.ok().and_then(|f| f.path()) {
-                me.cfg.borrow_mut().outline_dir = dir;
+                me.cfg.borrow_mut().outline_dir = dir.clone();
                 me.cfg.borrow().save();
                 me.refresh_library();
+                // Reading is kept in the Library, so it changes with it.
+                me.reader.set_library(&dir);
+                me.planner.set_library(&dir);
+                let showing = me.stack.visible_child_name();
+                match showing.as_deref() {
+                    Some("plan") => me.planner.show(),
+                    Some("reader") => me.reader.resume(),
+                    _ => {}
+                }
             }
         });
     }
@@ -4281,6 +4354,94 @@ impl App {
         self.refresh_library();
         self.save_window_state();
         self.toasts.add_toast(adw::Toast::new(&format!("{verb} “{title}”")));
+    }
+
+    /// Show the reading plan, or the reader, in place of a document.
+    fn show_reading(&self, plan: bool) {
+        self.dismiss_removal_offer();
+        if self.path.borrow().is_some() {
+            self.save_doc();
+            self.save_state();
+            self.dirty_doc.set(false);
+            self.dirty_state.set(false);
+        }
+        self.close_document();
+        self.details_bar.set_visible(false);
+        self.libbox.unselect_all();
+        self.reader.save();
+        let title = if plan {
+            self.planner.show();
+            "Reading plan".to_string()
+        } else {
+            self.reader.title()
+        };
+        self.stack.set_visible_child_name(if plan { "plan" } else { "reader" });
+        self.wtitle.set_title(&title);
+        self.wtitle.set_subtitle("Reading");
+        self.window.set_title(Some(&format!("{title} — Omaverse")));
+    }
+
+    /// Fetch whatever of a text is not here yet, a file at a time, and then
+    /// show again whatever was waiting for it.
+    fn fetch_corpus(self: &Rc<Self>, corpus: source::Corpus) {
+        let Some(part) = corpus.missing().into_iter().next() else {
+            self.reader.refresh();
+            self.planner.refresh();
+            if self.stack.visible_child_name().as_deref() == Some("reader") {
+                self.wtitle.set_title(&self.reader.title());
+            }
+            return;
+        };
+        if self.fetching.replace(true) {
+            return;
+        }
+        let fetching = adw::Toast::new(&format!(
+            "Fetching the {} ({} MB) — this happens once",
+            part.describe(),
+            part.megabytes
+        ));
+        fetching.set_timeout(0);
+        self.toasts.add_toast(fetching.clone());
+        let failed = {
+            let me = self.clone();
+            let fetching = fetching.clone();
+            move |why: String| {
+                eprintln!("omaverse: could not fetch the {}: {why}", part.describe());
+                part.discard();
+                fetching.dismiss();
+                me.fetching.set(false);
+                me.toasts.add_toast(adw::Toast::new("Could not fetch the text — check the connection"));
+            }
+        };
+        if let Some(dir) = part.local().parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut command: Vec<std::ffi::OsString> =
+            ["curl", "--fail", "--silent", "--location"].iter().map(Into::into).collect();
+        for (url, to) in &part.downloads() {
+            command.push("--output".into());
+            command.push(to.clone().into_os_string());
+            command.push(url.into());
+        }
+        let command: Vec<&std::ffi::OsStr> = command.iter().map(|s| s.as_os_str()).collect();
+        let fetch = match gio::Subprocess::newv(&command, gio::SubprocessFlags::NONE) {
+            Ok(fetch) => fetch,
+            Err(e) => return failed(e.to_string()),
+        };
+        let running = fetch.clone();
+        let me = self.clone();
+        fetch.wait_async(gio::Cancellable::NONE, move |done| {
+            if done.is_err() || !running.is_successful() {
+                return failed(format!("curl left with {}", running.exit_status()));
+            }
+            if let Err(e) = part.assemble() {
+                return failed(e.to_string());
+            }
+            fetching.dismiss();
+            me.fetching.set(false);
+            // The next file of it, or the page that was waiting.
+            me.fetch_corpus(corpus);
+        });
     }
 
     /// Put the window back to having nothing open.

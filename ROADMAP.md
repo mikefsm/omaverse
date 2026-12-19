@@ -69,6 +69,11 @@ them together is the verses each one covers.
 
 ## 5. Later
 
+- **Reading statistics.** The reader keeps every lookup and grade in
+  `events.tsv` and every sitting in the plan; nothing is made of them yet.
+  How much of a text can be read, which forms keep being looked up, and how
+  the reading has gone over time.
+- **Paragraphs in the reader**, and a bookmark within a chapter.
 - **A better Septuagint, when there is one.** Greek Old Testament sheets are
   filled in from Rahlfs with the CATSS morphology, which is non-commercial and
   has no punctuation. STEPBible has a tagged Greek Old Testament announced

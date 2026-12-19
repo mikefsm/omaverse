@@ -371,6 +371,52 @@ the wheel with `Ctrl` or `Cmd` held, zooms too.
 | `Shift`, on a stroke's end | The end moves one way only, across or up and down, so a line is made longer without being tilted |
 | `Ctrl`, on letting go | Puts the thing down without it taking hold of what is next to it |
 
+### Reading
+
+Two buttons above the Library are for reading a text through, which is a
+different thing from working a passage for a sermon.
+
+**Read** opens the Greek New Testament, the Hebrew Bible or the Septuagint at
+the chapter you left it at. Every word is coloured by how well you know its
+*form* — not the dictionary word but that inflected spelling of it, since
+knowing a verb's present is not knowing its aorist passive. Red is not known,
+then orange, yellow and green, and a form you read without thinking has no
+colour at all, so the page grows plainer as you go.
+
+Click a word for its dictionary form, parsing, gloss and how often it occurs,
+and grade it there from 0 to 5. The grade is the form's, wherever it occurs.
+Nothing is graded for you: meeting a word marks it *seen* and no more.
+
+| Key | Does |
+| --- | --- |
+| `0`–`5` | Grade the word in hand and go to the next |
+| `Tab`, `→` | The next word |
+| `Shift+Tab`, `←` | The word before |
+| `Esc` | Let go of the word |
+
+*Whole verse* grades every word of the verse at once, for a verse that is
+familiar. *Verse* shows one verse at a time. The rarity menu leaves common
+words uncoloured, so only the rarer ones stand out.
+
+**Reading plan** is a list of passages and your place in it. Making one is
+choosing a text, putting its books in order (tick off any you have read, move
+them with the arrows; the Greek New Testament starts from an easier-first
+order), and saying about how many verses a passage should have. That writes
+the schedule out, one passage to a line, and the list is yours to edit before
+you begin and at any time after — or to replace wholesale with your own.
+
+A sitting is the new passages and, before them, those of the two sittings
+before, so everything is read three times. The plan follows your progress and
+not the calendar: a pace only says how long the rest will take, nothing is
+ever overdue, and changing the pace does not move your place. *Take back the
+last sitting* undoes a finish; *Move my place to* jumps to a passage.
+
+The texts are the same ones interlinears are filled from, fetched once.
+Reading is kept in `.omaverse` in your Library folder, so it travels with
+your documents: `plan.toml`, `known.tsv` (a grade for each form), and
+`events.tsv`, a line for every lookup and grade, kept for the statistics
+that are to come.
+
 ### Theming
 
 omaverse follows the current omarchy theme. Themes publish a palette at
