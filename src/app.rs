@@ -113,7 +113,9 @@ button.oma-chip-pick { padding: 5px 14px; min-height: 34px; min-width: 0; font-w
 .oma-progress text { font-size: 8.5pt; opacity: 0.7; }
 .oma-details { font-size: 9.5pt; opacity: 0.75; font-weight: normal; border-radius: 0; padding: 8px 18px; border-bottom: 1px solid alpha(currentColor, 0.12); }
 .oma-wordcount progressbar trough, .oma-wordcount progressbar progress { min-height: 6px; border-radius: 3px; }
-.oma-wordcount { font-family: 'IBM Plex Mono', monospace; font-size: 10.5pt; padding: 3px 10px; border-radius: 8px; background-color: alpha(@window_bg_color, 0.85); color: alpha(@window_fg_color, 0.8); }
+/* 11pt and not 10.5: at 10.5 the tops of the figures fall between two rows
+   of the screen and are drawn so faint they look cut off. */
+.oma-wordcount { font-family: 'IBM Plex Mono', monospace; font-size: 11pt; padding: 3px 10px; border-radius: 8px; background-color: alpha(@window_bg_color, 0.85); color: alpha(@window_fg_color, 0.8); }
 .oma-beside { font-family: 'SBL BibLit','SBL Hebrew','SBL Greek','Source Serif 4','Noto Serif',serif; font-size: 12.5pt; }
 .oma-home-title { font-size: 26pt; font-weight: 800; }
 .oma-streak { font-size: 44pt; font-weight: 800; }
