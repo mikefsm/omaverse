@@ -296,6 +296,17 @@ pub fn emphasis(line: &str) -> Vec<Span> {
     found
 }
 
+/// A line without the marks of its emphasis: how a title reads in a list.
+pub fn plain(line: &str) -> String {
+    let mut hidden = vec![false; line.chars().count()];
+    for span in emphasis(line) {
+        for at in (span.whole.0..span.text.0).chain(span.text.1..span.whole.1) {
+            hidden[at] = true;
+        }
+    }
+    line.chars().zip(hidden).filter(|(_, gone)| !gone).map(|(c, _)| c).collect()
+}
+
 impl Anchor {
     fn whole_end(&self) -> usize {
         self.span.1
@@ -625,6 +636,13 @@ pub fn heading_lines(text: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_is_read_without_its_marks() {
+        assert_eq!(plain("The *Genesis* of **All** — 1:1"), "The Genesis of All — 1:1");
+        assert_eq!(plain("<u>Day **One**</u>"), "Day One");
+        assert_eq!(plain("2 * 3 = 6"), "2 * 3 = 6");
+    }
 
     #[test]
     fn a_reference_marker_is_recognised_but_only_in_its_own_form() {

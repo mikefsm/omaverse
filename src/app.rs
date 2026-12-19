@@ -187,6 +187,9 @@ pub struct App {
     /// Set while a sermon is open: it is written as a page of plain
     /// Markdown, with none of an outline's apparatus. See `writer`.
     writing: Cell<bool>,
+    /// An outline's history, for undo and redo. See `history`.
+    history: RefCell<Option<crate::history::History>>,
+    history_dirty: Cell<bool>,
     /// Set while the column is waiting to be put in the middle.
     fitting: Rc<Cell<bool>>,
     write_size: Cell<f64>,
@@ -381,6 +384,10 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         Some("verse"),
         &[("scale", &0.7), ("weight", &700), ("foreground", &"rgba(140,143,150,1)")],
     );
+    beside_view.buffer().create_tag(Some("strong"), &[("weight", &700)]);
+    beside_view.buffer().create_tag(Some("em"), &[("style", &pango::Style::Italic)]);
+    beside_view.buffer().create_tag(Some("underline"), &[("underline", &pango::Underline::Single)]);
+    beside_view.buffer().create_tag(Some("code"), &[("family", &"monospace")]);
     beside_view.buffer().create_tag(Some("outline-top"), &[("weight", &700), ("scale", &1.15)]);
     beside_view.buffer().create_tag(Some("outline-head"), &[("weight", &700)]);
     beside_view.buffer().create_tag(Some("outline-body"), &[("scale", &0.92), ("left-margin", &34)]);
@@ -633,6 +640,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         grid,
         stepper,
         writing: Cell::new(false),
+        history: RefCell::new(None),
+        history_dirty: Cell::new(false),
         fitting: Rc::new(Cell::new(false)),
         write_size: Cell::new(wstate.write_size.unwrap_or(WRITE_SIZE)),
         write_css: gtk::CssProvider::new(),
@@ -762,6 +771,9 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     {
         let a = app.clone();
         buffer.connect_changed(move |_| {
+            // Any change at all, the program's own included: the history
+            // looks at what the document has become, not at who changed it.
+            a.history_dirty.set(true);
             if !a.loading.get() {
                 a.dirty_doc.set(true);
                 a.dirty_style.set(true);
@@ -1356,6 +1368,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     {
         let a = app.clone();
         glib::timeout_add_local(Duration::from_millis(STYLE_MS), move || {
+            a.history_note(false);
             if a.dirty_style.get() {
                 a.dirty_style.set(false);
                 a.restyle();
@@ -2533,12 +2546,12 @@ impl App {
         let Some(label) = expander.child().and_downcast::<gtk::Label>() else { return };
 
         expander.set_list_row(Some(&row));
-        label.set_text(&obj.display_title());
+        label.set_text(&docview::plain(&obj.display_title()));
         unsafe { expander.set_data("oma-path", path_key(&obj.path())) };
         let binding = obj
             .bind_property("title", &label, "label")
             .transform_to(|_, t: String| {
-                Some(if t.trim().is_empty() { "Untitled".to_string() } else { t })
+                Some(if t.trim().is_empty() { "Untitled".to_string() } else { docview::plain(&t) })
             })
             .build();
         unsafe { item.set_data("oma-title-binding", binding) };
@@ -2626,11 +2639,79 @@ impl App {
             self.step_sheet(true);
             return;
         }
+        if self.history.borrow().is_some() {
+            self.step_outline(true);
+            return;
+        }
         if !self.buffer.can_undo() {
             return;
         }
         self.buffer.undo();
         self.after_history_change();
+    }
+
+    /// Tell the history what the outline has become, if it has changed.
+    /// `whole` marks a change that is one step by itself.
+    fn history_note(&self, whole: bool) {
+        if !self.history_dirty.replace(false) {
+            return;
+        }
+        let mut history = self.history.borrow_mut();
+        let Some(history) = history.as_mut() else { return };
+        let text = self.full_text();
+        let collapsed = self.dstate.borrow().collapsed.clone();
+        history.note(crate::history::Moment { text, collapsed }, whole, std::time::Instant::now());
+    }
+
+    /// Take the last change to the outline back, or put it back.
+    fn step_outline(&self, back: bool) {
+        // What was being typed just now is a step too.
+        self.history_note(false);
+        let was = self.full_text();
+        let then = {
+            let mut history = self.history.borrow_mut();
+            let Some(history) = history.as_mut() else { return };
+            if back { history.undo() } else { history.redo() }
+        };
+        let Some(then) = then else { return };
+
+        // Only what differs is put back, in the whole text with every toggle
+        // open: the rest of the page keeps its place and its styling.
+        self.unfold_all();
+        let (from, to, text) = crate::history::change(&was, &then.text);
+        self.loading.set(true);
+        let (mut start, mut end) = (self.buffer.iter_at_offset(from as i32), self.buffer.iter_at_offset(to as i32));
+        self.buffer.delete(&mut start, &mut end);
+        self.buffer.insert(&mut self.buffer.iter_at_offset(from as i32), &text);
+        self.loading.set(false);
+
+        self.dstate.borrow_mut().collapsed = then.collapsed;
+        self.dirty_state.set(true);
+        *self.doc.borrow_mut() = parse::parse(&then.text);
+        self.prune_collapsed();
+        // The cursor goes to the end of what came back, and that place is
+        // opened if it is inside a shut toggle: a change taken back out of
+        // sight would look like nothing happening.
+        let place = self.buffer.iter_at_offset((from + text.chars().count()) as i32);
+        self.buffer.place_cursor(&place);
+        let line = place.line() as usize;
+        if let Some((heading, path)) = self.toggle_at_line(line) {
+            let mut state = self.dstate.borrow_mut();
+            for depth in 1..path.len() {
+                state.collapsed.remove(&path_key(&path[..depth]));
+            }
+            if heading != line {
+                state.collapsed.remove(&path_key(&path));
+            }
+        }
+        self.rebuild_tree();
+        self.apply_folds();
+        self.view.scroll_to_mark(&self.buffer.get_insert(), 0.1, false, 0.0, 0.5);
+        // Setting the text back is not itself a change to remember.
+        self.history_dirty.set(false);
+        self.dirty_doc.set(true);
+        self.dirty_style.set(true);
+        self.dirty_cursor.set(true);
     }
 
     /// Remember the sheet before a change to it. `what` names the thing
@@ -2672,6 +2753,10 @@ impl App {
         }
         if self.sheet.borrow().is_some() {
             self.step_sheet(false);
+            return;
+        }
+        if self.history.borrow().is_some() {
+            self.step_outline(false);
             return;
         }
         if !self.buffer.can_redo() {
@@ -3129,6 +3214,8 @@ impl App {
     }
 
     fn run(&self, cmd: Cmd, at: Option<NodePath>) {
+        // What was typed before this is a step of its own.
+        self.history_note(false);
         // Restructuring rewrites the whole buffer from the full document.
         self.unfold_all();
         let mut doc = parse::parse(&self.text());
@@ -3171,6 +3258,10 @@ impl App {
         self.rebuild_tree();
         self.apply_folds();
         self.dirty_doc.set(true);
+        // And so is this: two sections moved one after the other are taken
+        // back one at a time.
+        self.history_dirty.set(true);
+        self.history_note(true);
 
         if out.focus_title {
             // A fresh section: land the cursor where its name goes.
@@ -3262,6 +3353,7 @@ impl App {
     pub fn open(&self, path: &PathBuf) {
         self.dismiss_removal_offer();
         self.set_writing(None);
+        *self.history.borrow_mut() = None;
         // Whatever is open goes to disk first, whichever kind is arriving:
         // autosave is on a timer, so switching can otherwise outrun it.
         if self.path.borrow().is_some() {
@@ -3312,6 +3404,15 @@ impl App {
         self.rebuild_tree();
         self.apply_folds();
         self.queue_gutter();
+        // An outline keeps its own history; a sermon's page keeps the text
+        // view's, which nothing there disturbs.
+        *self.history.borrow_mut() = (!self.writing.get()).then(|| {
+            crate::history::History::new(crate::history::Moment {
+                text: src.clone(),
+                collapsed: self.dstate.borrow().collapsed.clone(),
+            })
+        });
+        self.history_dirty.set(false);
 
         self.record_stamp(path);
         self.conflict.set(false);
@@ -4926,9 +5027,10 @@ impl App {
                         Some(depth) => {
                             let tag = if depth == 0 { "outline-top" } else { "outline-head" };
                             let inset = "\u{2003}".repeat(depth.saturating_sub(1));
-                            buffer.insert_with_tags_by_name(&mut end, &format!("{inset}{line}\n"), &[tag]);
+                            buffer.insert_with_tags_by_name(&mut end, &inset, &[tag]);
+                            insert_marked(&buffer, &mut end, &line, tag);
                         }
-                        None => buffer.insert_with_tags_by_name(&mut end, &format!("{line}\n"), &["outline-body"]),
+                        None => insert_marked(&buffer, &mut end, &line, "outline-body"),
                     }
                 }
             }
@@ -5211,6 +5313,7 @@ impl App {
     /// Put the window back to having nothing open.
     fn close_document(&self) {
         self.set_writing(None);
+        *self.history.borrow_mut() = None;
         *self.path.borrow_mut() = None;
         *self.sheet.borrow_mut() = None;
         self.canvas.clear();
@@ -6703,4 +6806,46 @@ fn fit_column(view: &gtk::TextView, scroll: &gtk::ScrolledWindow) {
         view.set_left_margin(side);
         view.set_right_margin(side);
     }
+}
+
+/// Put a line of an outline into a page for reading: its emphasis drawn, and
+/// the marks that made it, and those of a note, left out.
+fn insert_marked(buffer: &gtk::TextBuffer, end: &mut gtk::TextIter, line: &str, base: &str) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut looks: Vec<Vec<&str>> = vec![Vec::new(); chars.len()];
+    let mut hidden = vec![false; chars.len()];
+    for span in docview::emphasis(line) {
+        let tag = match span.kind {
+            docview::Emphasis::Strong => "strong",
+            docview::Emphasis::Em => "em",
+            docview::Emphasis::Code => "code",
+            docview::Emphasis::Underline => "underline",
+        };
+        for look in looks.iter_mut().take(span.text.1).skip(span.text.0) {
+            look.push(tag);
+        }
+        for at in (span.whole.0..span.text.0).chain(span.text.1..span.whole.1) {
+            hidden[at] = true;
+        }
+    }
+    for anchor in docview::anchors(line) {
+        for at in (anchor.span.0..anchor.text.0).chain(anchor.text.1..anchor.span.1) {
+            hidden[at] = true;
+        }
+    }
+    let mut at = 0;
+    while at < chars.len() {
+        let mut to = at + 1;
+        while to < chars.len() && hidden[to] == hidden[at] && looks[to] == looks[at] {
+            to += 1;
+        }
+        if !hidden[at] {
+            let run: String = chars[at..to].iter().collect();
+            let mut tags = vec![base];
+            tags.extend(looks[at].iter());
+            buffer.insert_with_tags_by_name(end, &run, &tags);
+        }
+        at = to;
+    }
+    buffer.insert_with_tags_by_name(end, "\n", &[base]);
 }

@@ -266,6 +266,12 @@ what is written under them, and a diagram's strokes and words. In a sheet, what
 is typed or chosen in one field of one word is one step. A file's history lasts
 while it is open.
 
+An outline keeps its history itself, as the whole document at each step, so
+that nothing done to the page can lose it: not a toggle shut, nor a section
+moved. A run of typing is one step, ended by a pause; a section indented,
+moved or removed is a step of its own. Stepping back opens the place the
+change was in, if it was shut, and leaves every other toggle as it was.
+
 On a Mac, `Cmd` does what `Ctrl` does here and for the other shortcuts.
 
 ### Interlinears
@@ -491,7 +497,8 @@ The button at the right of the header sets the passage **beside** the sermon,
 at the left, and puts it away again. The menu above it chooses what: your own
 English, which is the glosses of the passage's interlinear read as running
 text, verse by verse; the part of the book's outline that is about these
-verses; the Greek or Hebrew itself; or the passage's notes.
+verses, with its bold, italic and underlining drawn; the Greek or Hebrew
+itself; or the passage's notes.
 What was showing is what shows the next time.
 
 The face is IBM Plex Mono, which is installed with the program (see
