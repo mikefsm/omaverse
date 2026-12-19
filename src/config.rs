@@ -7,11 +7,17 @@ use std::path::PathBuf;
 pub struct Config {
     /// Scanned recursively for `.md` files to populate the library sidebar.
     pub outline_dir: PathBuf,
+    /// Which model reads a sermon, when one other than the usual is wanted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_model: Option<String>,
+    /// What the preacher holds to, which a sermon's doctrine is read against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { outline_dir: crate::state::home().join("Documents/Omaverse") }
+        Config { outline_dir: crate::state::home().join("Documents/Omaverse"), claude_model: None, standard: None }
     }
 }
 
@@ -50,7 +56,7 @@ impl Config {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let body = format!(
+        let mut body = format!(
             "# omaverse configuration\n\
              # The library: scanned for outlines, interlinears and diagrams.\n\
              # Subfolders become groups in the sidebar.\n\
@@ -58,6 +64,14 @@ impl Config {
              outline_dir = {}\n",
             toml::Value::from(self.outline_dir.to_string_lossy().to_string())
         );
+        // What a sermon is analysed with and against, set from the app:
+        // the document menu, "Claude settings…". The API key is not here.
+        if let Some(model) = &self.claude_model {
+            body.push_str(&format!("claude_model = {}\n", toml::Value::from(model.clone())));
+        }
+        if let Some(standard) = &self.standard {
+            body.push_str(&format!("standard = {}\n", toml::Value::from(standard.clone())));
+        }
         if let Err(e) = crate::atomic_write(&path, body.as_bytes()) {
             eprintln!("omaverse: could not save {}: {e}", path.display());
         }

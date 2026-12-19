@@ -79,7 +79,8 @@ account and installs exactly what the AUR package would.
 
 ### From the source tree
 
-Needs Rust, GTK 4.12+, libadwaita 1.5+ and enchant.
+Needs Rust, GTK 4.12+, libadwaita 1.5+ and enchant, and on Linux the
+development files of D-Bus and OpenSSL, which reach the keyring and Anthropic.
 
 ```sh
 ./install.sh
@@ -506,6 +507,48 @@ What was showing is what shows the next time.
 
 The face is IBM Plex Mono, which is installed with the program (see
 `fonts/OFL.txt`).
+
+### Having Claude read a sermon
+
+**Analyse the sermon with Claude** in the document menu, or **Claude's
+analysis** in the menu above the pane beside a sermon, shows what Claude made of
+it. Nothing is sent until **Analyse** is pressed. Then the sermon goes to
+Anthropic's API, with the part of the book's outline that is about its passage,
+the passage's `Notes.md`, and its details: reference, title, series, readings,
+and the length it is meant to run to. Your translation is not sent.
+
+What comes back is a short summary, then remarks under five heads:
+faithfulness to the text, structure and flow, clarity for listeners,
+illustration and application, and doctrine. A remark that is about a place has
+**Show the place**, which goes to it.
+
+With the remarks come small changes: a sentence or short paragraph rewritten,
+or a sentence or two added. Each is a card with the words it is about, the
+words offered, and the reason. **Apply** makes the change in the sermon as one
+step, which `Ctrl+Z` takes back; **Show** goes to the place; **Dismiss** puts
+the card aside. A change is known by the words it quotes, so a card whose
+words you have since rewritten says that it no longer applies, and one whose
+new words are in the sermon says so, whether Apply put them there or you did.
+
+The analysis is kept in the passage's folder as `analysis.json`, and is there
+the next time the sermon is opened. **Analyse again** replaces it.
+
+**Claude settings…** in the document menu holds three things:
+
+- **The API key**, made at platform.claude.com. It is kept in the desktop's
+  keyring (the Secret Service on Linux, the Keychain on a Mac), and where
+  there is none, in `~/.config/omaverse/anthropic-api-key`, readable by you
+  alone. It is never put in the Library, so it is not carried to another
+  machine by whatever syncs your documents: each machine is given its own.
+  `ANTHROPIC_API_KEY` is used if no key has been saved.
+- **The model.** Claude Fable 5.2 unless another is chosen; Opus 5.5 and
+  Sonnet 5.5 cost less.
+- **The doctrinal standard**: what you hold to, in your own words, such as a
+  confession or a statement of faith. Doctrine is read against it. Left empty,
+  only what plainly contradicts the creeds is remarked on. It is kept in
+  `~/.config/omaverse/config.toml`, and so is set on each machine.
+
+Use of the API is billed by Anthropic to the account the key belongs to.
 
 ### Notes
 

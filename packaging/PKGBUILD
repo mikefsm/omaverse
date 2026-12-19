@@ -15,7 +15,7 @@ pkgdesc="Outline scripture, annotate the original languages, and diagram sentenc
 arch=('x86_64' 'aarch64')
 url="https://github.com/mikefsm/omaverse"
 license=('MIT')
-depends=('gtk4' 'libadwaita' 'enchant' 'cairo' 'pango' 'glib2')
+depends=('gtk4' 'libadwaita' 'enchant' 'cairo' 'pango' 'glib2' 'dbus' 'openssl')
 makedepends=('cargo' 'git')
 optdepends=(
   'ttf-sbl-biblit: SBL BibLit, for setting Greek and Hebrew properly'

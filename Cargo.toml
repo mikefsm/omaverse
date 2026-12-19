@@ -16,6 +16,9 @@ enchant = "0.3.0"
 pangocairo = "0.22.9"
 cairo-rs = { version = "0.22.9", features = ["pdf"] }
 harper-core = { version = "3.2.0", default-features = false, features = ["concurrent"] }
+# TLS is the system's own, so nothing is built in C to make a connection.
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+keyring = { version = "3", default-features = false, features = ["apple-native", "sync-secret-service", "crypto-rust"] }
 
 [profile.release]
 opt-level = 2

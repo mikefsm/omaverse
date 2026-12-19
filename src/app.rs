@@ -62,10 +62,14 @@ enum Beside {
     Outline(PathBuf, String),
     /// What was marked in the commentaries, as cards to be dragged in.
     Quotes(PathBuf),
+    /// What Claude made of the sermon, for the passage in this folder.
+    Analysis(PathBuf),
 }
 
 /// What reading notes are called where what goes beside a sermon is chosen.
 const READING_NOTES: &str = "Reading notes";
+/// What Claude's reading of a sermon is called in the list of what goes beside it.
+const ANALYSIS: &str = "Claude's analysis";
 /// How long one pass of styling may spend reading lines for their grammar.
 const GRAMMAR_AT_ONCE: Duration = Duration::from_millis(25);
 
@@ -260,6 +264,14 @@ pub struct App {
     /// The text beside a sermon, or the cards of its reading notes.
     beside_inner: gtk::Stack,
     quotes: crate::quotes::Panel,
+    /// What Claude made of the sermon, with the changes it offers.
+    analysis: crate::analysis::Panel,
+    /// The passage whose sermon is with Claude now, and the way to call it
+    /// off.
+    #[allow(clippy::type_complexity)]
+    analysing: RefCell<Option<(PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
+    /// Whether there is an API key, once that has been looked into.
+    keyed: Cell<Option<bool>>,
     home: crate::home::Home,
     /// Set while a text is being fetched for reading, so it is asked for once.
     fetching: Cell<bool>,
@@ -528,7 +540,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                 by => (size.get() + by).clamp(BESIDE_SIZE * 0.6, BESIDE_SIZE * 2.6),
             };
             size.set(to);
-            css.load_from_string(&format!("textview.oma-beside, .oma-quotes {{ font-size: {to:.1}pt; }}"));
+            css.load_from_string(&format!("textview.oma-beside, .oma-quotes, .oma-analysis {{ font-size: {to:.1}pt; }}"));
         }
     };
     beside_sized(f64::MIN_POSITIVE);
@@ -562,6 +574,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     beside_inner.set_vexpand(true);
     beside_inner.add_named(&beside_scroll, Some("text"));
     beside_inner.add_named(&quotes.root, Some("quotes"));
+    let analysis = crate::analysis::Panel::new();
+    beside_inner.add_named(&analysis.root, Some("analysis"));
     let beside = gtk::Box::new(gtk::Orientation::Vertical, 0);
     beside.append(&beside_bar);
     beside.append(&beside_inner);
@@ -748,6 +762,8 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     doc_menu.append(Some("Export as Word (.docx)…"), Some("win.export-docx"));
     doc_menu.append(Some("Export as RTF…"), Some("win.export-rtf"));
     doc_menu.append(Some("Import reading notes (CSV)…"), Some("win.import-notes"));
+    doc_menu.append(Some("Analyse the sermon with Claude"), Some("win.analyse"));
+    doc_menu.append(Some("Claude settings…"), Some("win.claude-settings"));
     doc_menu.append(Some("Rename…"), Some("win.rename-open"));
     // How wide a sermon is written.
     let width_menu = gio::Menu::new();
@@ -864,6 +880,9 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         beside_size: beside_size.clone(),
         beside_inner: beside_inner.clone(),
         quotes,
+        analysis,
+        analysing: RefCell::new(None),
+        keyed: Cell::new(None),
         home,
         fetching: Cell::new(false),
         fetch_queue: RefCell::new(Vec::new()),
@@ -1580,6 +1599,26 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let a = app.clone();
         move || a.import_notes()
     });
+    add_action(&window, "claude-settings", {
+        let a = app.clone();
+        move || a.claude_settings()
+    });
+    add_action(&window, "analyse", {
+        let a = app.clone();
+        move || a.open_analysis()
+    });
+    {
+        let a = app.clone();
+        app.analysis.connect_run(move |start| if start { a.analyse() } else { a.stop_analysing() });
+        let a = app.clone();
+        app.analysis.connect_apply(move |at| a.apply_suggestion(at));
+        let a = app.clone();
+        app.analysis.connect_dismiss(move |(at, aside)| a.dismiss_suggestion(at, aside));
+        let a = app.clone();
+        app.analysis.connect_find(move |words| a.find_words(&words));
+        let a = app.clone();
+        app.analysis.connect_settings(move |()| a.claude_settings());
+    }
     {
         // A note chosen in the list goes where the caret is.
         let a = app.clone();
@@ -1699,6 +1738,11 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                 // in the list of them as soon as it is on the page.
                 if a.writing.get() && a.beside_inner.visible_child_name().as_deref() == Some("quotes") {
                     a.quotes.mark(&a.text());
+                }
+                // And a change Claude offered is seen to be made, or to
+                // apply no longer, as the words it is about are written on.
+                if a.writing.get() && a.beside_inner.visible_child_name().as_deref() == Some("analysis") {
+                    a.analysis.mark(&a.text());
                 }
             }
             if a.dirty_cursor.get() {
@@ -1825,7 +1869,7 @@ fn apply_theme(provider: &gtk::CssProvider) {
 
 fn load_css() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(&format!("{CSS}{}", crate::quotes::CSS));
+    provider.load_from_string(&format!("{CSS}{}{}", crate::quotes::CSS, crate::analysis::CSS));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -5625,6 +5669,9 @@ impl App {
         if notes.exists() {
             english.push((READING_NOTES.to_string(), Beside::Quotes(notes)));
         }
+        if dir.join(passage::MANIFEST).is_file() {
+            english.push((ANALYSIS.to_string(), Beside::Analysis(dir.to_path_buf())));
+        }
 
         self.beside_setting.set(true);
         let labels: Vec<&str> = english.iter().map(|(label, _)| label.as_str()).collect();
@@ -5658,6 +5705,11 @@ impl App {
             self.beside_inner.set_visible_child_name("quotes");
             return;
         }
+        if let Beside::Analysis(dir) = &source {
+            self.show_analysis(dir);
+            self.beside_inner.set_visible_child_name("analysis");
+            return;
+        }
         self.beside_inner.set_visible_child_name("text");
 
         let buffer = self.beside_view.buffer();
@@ -5668,7 +5720,7 @@ impl App {
             Beside::File(path) => {
                 buffer.insert(&mut end, &std::fs::read_to_string(path).unwrap_or_default());
             }
-            Beside::Quotes(_) => {}
+            Beside::Quotes(_) | Beside::Analysis(_) => {}
             Beside::Outline(path, reference) => {
                 let lines = Reference::parse(reference).and_then(|wanted| {
                     crate::writer::outline_of(&std::fs::read_to_string(path).unwrap_or_default(), &wanted)
@@ -5717,6 +5769,339 @@ impl App {
         } else {
             gtk::TextDirection::Ltr
         });
+    }
+
+    // ---- Claude's analysis -------------------------------------------------
+
+    /// Whether there is an API key to ask with. The keyring is asked once
+    /// and the answer kept, for asking may mean unlocking it.
+    fn keyed(&self) -> bool {
+        if let Some(known) = self.keyed.get() {
+            return known;
+        }
+        let known = crate::analysis::key::get().is_some();
+        self.keyed.set(Some(known));
+        known
+    }
+
+    /// Whether the analysis of the passage in this folder is on the screen.
+    fn shows_analysis_of(&self, dir: &Path) -> bool {
+        self.writing.get()
+            && self.open_passage().as_deref() == Some(dir)
+            && self.beside_inner.visible_child_name().as_deref() == Some("analysis")
+    }
+
+    fn show_analysis(&self, dir: &Path) {
+        self.analysis.show(crate::analysis::load(dir), &self.text(), self.keyed());
+        let with_claude = self.analysing.borrow().as_ref().is_some_and(|(d, _)| d == dir);
+        self.analysis.set_busy(with_claude.then_some("Claude is reading the sermon…"));
+    }
+
+    /// Bring the analysis beside the sermon that is open.
+    fn open_analysis(&self) {
+        let dir = self.open_passage().filter(|_| self.writing.get());
+        let Some(dir) = dir else {
+            self.toasts.add_toast(adw::Toast::new("Open a sermon first: it is the sermon Claude reads"));
+            return;
+        };
+        *self.beside_choice.borrow_mut() = ANALYSIS.to_string();
+        self.fill_beside(&dir);
+        self.beside_btn.set_active(true);
+        self.save_window_state();
+    }
+
+    /// Send the open sermon to Claude, with what there is of its passage.
+    fn analyse(self: &Rc<Self>) {
+        use crate::analysis::{self, Heard};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::TryRecvError;
+        use std::sync::Arc;
+        let Some(dir) = self.open_passage().filter(|_| self.writing.get()) else { return };
+        if self.analysing.borrow().is_some() {
+            self.toasts.add_toast(adw::Toast::new("Claude is still reading another sermon"));
+            return;
+        }
+        let Some((key, _)) = analysis::key::get() else {
+            self.keyed.set(Some(false));
+            self.show_analysis(&dir);
+            return;
+        };
+        let sermon = self.text();
+        let words = crate::writer::word_count(&sermon);
+        if words < 50 {
+            self.analysis.fail("There is not enough of the sermon yet for Claude to read.");
+            return;
+        }
+        let found = Passage::load(&dir);
+        // The passage's part of the book's outline, as it would be shown
+        // beside the sermon.
+        let outline = self.beside_sources.borrow().iter().find_map(|(_, source)| match source {
+            Beside::Outline(path, reference) => {
+                let wanted = Reference::parse(reference)?;
+                let lines = crate::writer::outline_of(&std::fs::read_to_string(path).ok()?, &wanted)?;
+                let lines: Vec<String> = lines
+                    .into_iter()
+                    .map(|(depth, line)| match depth {
+                        Some(depth) => format!("{} {}", "#".repeat(depth + 1), line.trim()),
+                        None => line.trim_end().to_string(),
+                    })
+                    .collect();
+                Some(lines.join("\n"))
+            }
+            _ => None,
+        });
+        let cfg = self.cfg.borrow();
+        let asked = analysis::Asked {
+            model: cfg.claude_model.clone().unwrap_or_else(|| analysis::MODELS[0].0.to_string()),
+            standard: cfg.standard.clone().unwrap_or_default(),
+            sermon,
+            reference: found.as_ref().map(|p| p.reference.clone()).unwrap_or_default(),
+            title: found.as_ref().and_then(|p| p.title.clone()),
+            series: found.as_ref().and_then(|p| p.series.clone()),
+            readings: found.iter().flat_map(|p| [p.ot_reading.clone(), p.nt_reading.clone()]).flatten().collect(),
+            words,
+            goal: found.as_ref().and_then(|p| p.word_goal),
+            outline,
+            notes: std::fs::read_to_string(dir.join(Piece::Notes.file_name())).ok(),
+        };
+        drop(cfg);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let heard = analysis::ask(key, asked, stop.clone());
+        *self.analysing.borrow_mut() = Some((dir.clone(), stop.clone()));
+        self.analysis.set_busy(Some("Claude is reading the sermon…"));
+        let me = self.clone();
+        glib::timeout_add_local(Duration::from_millis(200), move || {
+            // Called off: whatever comes of it now is not wanted.
+            if stop.load(Ordering::Relaxed) {
+                return glib::ControlFlow::Break;
+            }
+            loop {
+                let outcome = match heard.try_recv() {
+                    Ok(Heard::Writing(so_far)) => {
+                        if me.shows_analysis_of(&dir) {
+                            me.analysis.set_busy(Some(&format!(
+                                "Claude is writing — {} characters so far",
+                                passage::thousands(so_far)
+                            )));
+                        }
+                        continue;
+                    }
+                    Ok(Heard::Done(outcome)) => outcome,
+                    Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Err(TryRecvError::Disconnected) => Err("The analysis stopped before it was finished.".to_string()),
+                };
+                *me.analysing.borrow_mut() = None;
+                me.analysed(&dir, outcome);
+                return glib::ControlFlow::Break;
+            }
+        });
+    }
+
+    /// Give up on the analysis that is being waited for.
+    fn stop_analysing(&self) {
+        if let Some((_, stop)) = self.analysing.borrow_mut().take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.analysis.set_busy(None);
+    }
+
+    /// Keep an analysis that has come, and show it if its sermon is open.
+    fn analysed(&self, dir: &Path, outcome: Result<crate::analysis::Analysis, String>) {
+        let shown = self.shows_analysis_of(dir);
+        match outcome {
+            Ok(mut analysis) => {
+                analysis.when = glib::DateTime::now_local()
+                    .ok()
+                    .and_then(|now| now.format("%-e %B %Y").ok())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if let Err(e) = crate::analysis::save(dir, &analysis) {
+                    eprintln!("omaverse: could not keep the analysis in {}: {e}", dir.display());
+                    self.toasts.add_toast(adw::Toast::new(&format!("Could not keep the analysis — {e}")));
+                }
+                if shown {
+                    self.analysis.show(Some(analysis), &self.text(), true);
+                    self.analysis.set_busy(None);
+                } else {
+                    self.toasts.add_toast(adw::Toast::new("Claude's analysis is ready, beside its sermon"));
+                }
+            }
+            Err(why) => {
+                if shown {
+                    self.analysis.set_busy(None);
+                    self.analysis.fail(&why);
+                } else {
+                    self.toasts.add_toast(adw::Toast::new(&format!("The analysis failed — {why}")));
+                }
+            }
+        }
+    }
+
+    /// Make one of Claude's changes in the sermon, as a step undo takes back.
+    fn apply_suggestion(&self, at: usize) {
+        if !self.writing.get() {
+            return;
+        }
+        let Some(suggestion) = self.analysis.suggestion(at) else { return };
+        let text = self.text();
+        let Some((from, to, new)) = crate::analysis::change(&text, &suggestion) else {
+            self.analysis.mark(&text);
+            return;
+        };
+        let chars = |byte: usize| text[..byte].chars().count();
+        let from_chars = chars(from);
+        // What is new is left selected, so that it is seen where it went.
+        let lead = new.chars().take_while(|c| c.is_whitespace()).count();
+        let select = (from_chars + lead, from_chars + new.chars().count());
+        self.writer_edit(crate::writer::Edit { from: from_chars, to: chars(to), text: new, select });
+        self.view.scroll_to_mark(&self.buffer.get_insert(), 0.0, true, 0.0, 0.35);
+        self.view.grab_focus();
+        self.analysis.mark(&self.text());
+    }
+
+    /// Put one of Claude's changes aside, or take it up again.
+    fn dismiss_suggestion(&self, at: usize, aside: bool) {
+        let Some(dir) = self.open_passage() else { return };
+        let Some(mut analysis) = crate::analysis::load(&dir) else { return };
+        let Some(suggestion) = analysis.suggestions.get_mut(at) else { return };
+        suggestion.dismissed = aside;
+        if let Err(e) = crate::analysis::save(&dir, &analysis) {
+            self.toasts.add_toast(adw::Toast::new(&format!("Could not keep the analysis — {e}")));
+        }
+        self.analysis.show(Some(analysis), &self.text(), self.keyed());
+    }
+
+    /// Go to some words of the sermon, and select them.
+    fn find_words(&self, words: &str) {
+        let text = self.text();
+        let Some((from, to)) = crate::analysis::locate(&text, words) else {
+            self.toasts.add_toast(adw::Toast::new("Those words are not in the sermon as it now stands"));
+            return;
+        };
+        let chars = |byte: usize| text[..byte].chars().count() as i32;
+        self.buffer.select_range(&self.buffer.iter_at_offset(chars(to)), &self.buffer.iter_at_offset(chars(from)));
+        self.view.scroll_to_mark(&self.buffer.get_insert(), 0.0, true, 0.0, 0.35);
+        self.view.grab_focus();
+    }
+
+    /// The API key, the model, and what the preacher holds to.
+    fn claude_settings(self: &Rc<Self>) {
+        use crate::analysis::{key, MODELS};
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.set_size_request(460, -1);
+        let caption = |text: &str| {
+            let label = gtk::Label::new(Some(text));
+            label.add_css_class("oma-group");
+            label.set_halign(gtk::Align::Start);
+            label.set_margin_top(6);
+            label
+        };
+        let hint = |text: &str| {
+            let label = gtk::Label::builder().label(text).xalign(0.0).wrap(true).build();
+            label.add_css_class("dim-label");
+            label.add_css_class("caption");
+            label
+        };
+
+        column.append(&caption("Anthropic API key"));
+        let entry = gtk::PasswordEntry::builder().show_peek_icon(true).build();
+        column.append(&entry);
+        const NO_KEY: &str = "No key yet. One is made at platform.claude.com, under API keys, and pasted here.";
+        let kept = key::get().map(|(_, kept)| kept);
+        let kept_line = hint(kept.map_or(NO_KEY, |k| k.describe()));
+        column.append(&kept_line);
+        if kept.is_some() {
+            entry.set_placeholder_text(Some("Paste another to replace it"));
+        }
+        let forget = gtk::Button::with_label("Remove the key");
+        forget.set_halign(gtk::Align::Start);
+        forget.add_css_class("flat");
+        forget.set_visible(matches!(kept, Some(key::Kept::Keyring | key::Kept::File)));
+        column.append(&forget);
+        {
+            let (me, kept_line, entry) = (self.clone(), kept_line.clone(), entry.clone());
+            forget.connect_clicked(move |forget| {
+                key::forget();
+                me.keyed.set(None);
+                kept_line.set_text(key::get().map_or(NO_KEY, |(_, k)| k.describe()));
+                entry.set_placeholder_text(None);
+                forget.set_visible(false);
+            });
+        }
+
+        column.append(&caption("Model"));
+        let names: Vec<String> = MODELS.iter().map(|(_, name, note)| format!("{name} — {note}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let model = gtk::DropDown::from_strings(&names);
+        let chosen = self.cfg.borrow().claude_model.clone();
+        let at = MODELS.iter().position(|(id, _, _)| Some(*id) == chosen.as_deref()).unwrap_or(0);
+        model.set_selected(at as u32);
+        column.append(&model);
+
+        column.append(&caption("Doctrinal standard"));
+        let standard = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(8)
+            .bottom_margin(8)
+            .left_margin(10)
+            .right_margin(10)
+            .accepts_tab(false)
+            .build();
+        standard.buffer().set_text(self.cfg.borrow().standard.as_deref().unwrap_or(""));
+        let framed = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(84)
+            .child(&standard)
+            .build();
+        framed.add_css_class("card");
+        column.append(&framed);
+        column.append(&hint(
+            "What you hold to, in your own words — a confession, a tradition, a statement of faith. A sermon's doctrine is read against it. Left empty, only what plainly contradicts the creeds is remarked on.",
+        ));
+        let sent = hint(
+            "The key stays on this machine and is never put in the Library. Nothing is sent until you press Analyse; then the sermon goes to Anthropic with the outline of its passage, its notes and its details.",
+        );
+        sent.set_margin_top(8);
+        column.append(&sent);
+
+        let dlg = adw::AlertDialog::new(Some("Claude settings"), None);
+        dlg.set_extra_child(Some(&column));
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("save", "Save");
+        dlg.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("save"));
+        dlg.set_close_response("cancel");
+        let me = self.clone();
+        dlg.connect_response(None, move |_, answer| {
+            if answer != "save" {
+                return;
+            }
+            let typed = entry.text();
+            if !typed.trim().is_empty() {
+                match key::set(&typed) {
+                    Ok(kept) => me.toasts.add_toast(adw::Toast::new(kept.describe())),
+                    Err(why) => me.toasts.add_toast(adw::Toast::new(&why)),
+                }
+            }
+            me.keyed.set(None);
+            let buffer = standard.buffer();
+            let said = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().to_string();
+            {
+                let mut cfg = me.cfg.borrow_mut();
+                cfg.claude_model = match model.selected() as usize {
+                    0 => None,
+                    n => MODELS.get(n).map(|(id, _, _)| id.to_string()),
+                };
+                cfg.standard = (!said.is_empty()).then_some(said);
+                cfg.save();
+            }
+            // The pane may have been saying that a key is wanted.
+            if let Some(dir) = me.open_passage().filter(|dir| me.shows_analysis_of(dir)) {
+                me.show_analysis(&dir);
+            }
+        });
+        dlg.present(Some(&self.window));
     }
 
     /// Go to the home page, putting away whatever is open.
