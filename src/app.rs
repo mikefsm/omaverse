@@ -418,8 +418,11 @@ struct Fold {
 pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     load_css();
     let themed = install_theme();
+    // Where no theme publishes a palette, as on a Mac, and nothing has been
+    // chosen yet, begin as the desktop is: light on a light one.
+    let unthemed = theme::Palette::load().is_none();
     LIGHT.store(
-        state::load_window_state().light.unwrap_or(false),
+        state::load_window_state().light.unwrap_or_else(|| unthemed && !adw::StyleManager::default().is_dark()),
         std::sync::atomic::Ordering::Relaxed,
     );
     apply_theme(&themed);
@@ -2250,9 +2253,12 @@ fn apply_theme(provider: &gtk::CssProvider) {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceLight);
         return;
     }
+    // With no theme's palette there is only the desktop to follow, and a
+    // desktop that is light already would leave the switch doing nothing.
+    // So off is dark, and the switch is one between the two.
     let Some(palette) = theme::Palette::load() else {
         provider.load_from_string("");
-        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         return;
     };
     provider.load_from_string(&palette.css());
