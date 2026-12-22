@@ -167,7 +167,61 @@ impl Plan {
         self.read.clear();
     }
 
-    /// Where the plan stands, in a line.
+    /// The days on which a day of the plan was finished, as counts of days.
+    fn days_finished(&self) -> std::collections::BTreeSet<i64> {
+        self.finished.iter().filter_map(|d| day_number(d)).collect()
+    }
+
+    /// How many days running a day's reading has been finished, up to
+    /// today; or up to yesterday, while today's is still to do.
+    pub fn streak(&self, today: &str) -> u32 {
+        let done = self.days_finished();
+        let Some(today) = day_number(today) else { return 0 };
+        let mut day = if done.contains(&today) { today } else { today - 1 };
+        let mut run = 0;
+        while done.contains(&day) {
+            run += 1;
+            day -= 1;
+        }
+        run
+    }
+
+    /// The longest run of days there has been.
+    pub fn longest_streak(&self) -> u32 {
+        let (mut longest, mut run, mut before) = (0, 0, None);
+        for day in self.days_finished() {
+            run = if before == Some(day - 1) { run + 1 } else { 1 };
+            longest = longest.max(run);
+            before = Some(day);
+        }
+        longest
+    }
+
+    /// Whether a day of the plan was finished on this date.
+    pub fn read_on(&self, date: &str) -> bool {
+        self.finished.iter().any(|d| d == date)
+    }
+
+    /// How many chapters were read on each date: those of each day of the
+    /// plan that was finished on it. A day that was only partly read is
+    /// not written down anywhere, and is not counted.
+    pub fn chapters_by_day(&self) -> std::collections::HashMap<String, u32> {
+        let mut days = std::collections::HashMap::new();
+        // The last date is the day before the one in hand, and so back.
+        for (back, date) in self.finished.iter().rev().enumerate() {
+            let Some(day) = self.day.checked_sub(back + 1) else { break };
+            let chapters: u32 = self
+                .tracks
+                .iter()
+                .filter_map(|track| bible::parse_passages(track.on(day)?))
+                .flatten()
+                .map(|p| u32::from(p.to.0.saturating_sub(p.from.0)) + 1)
+                .sum();
+            *days.entry(date.clone()).or_default() += chapters;
+        }
+        days
+    }
+
     /// For a plan set between dates, how the reading stands beside them on
     /// a day: nothing when it is where the dates would have it, which the
     /// plan's name already tells.
@@ -195,6 +249,7 @@ impl Plan {
         }
     }
 
+    /// Where the plan stands, in a line.
     pub fn standing(&self) -> String {
         match (self.length(), self.done()) {
             (Some(days), true) => format!("{} · read through, {days} days", self.name),
@@ -680,6 +735,30 @@ mod tests {
         assert_eq!(Ready::Straight.make(1).pace("2027-01-04"), None);
         let text = toml::to_string(&plan).expect("written");
         assert_eq!(toml::from_str::<Plan>(&text).expect("read"), plan);
+    }
+
+    #[test]
+    fn the_days_a_plan_was_read_on_make_runs_and_a_count_of_chapters() {
+        let mut plan = Ready::MCheyne.make(1);
+        assert_eq!((plan.streak("2026-12-22"), plan.longest_streak()), (0, 0));
+        for date in ["2026-12-10", "2026-12-11", "2026-12-12", "2026-12-20", "2026-12-21"] {
+            for track in 0..4 {
+                plan.mark(track, date);
+            }
+        }
+        assert_eq!(plan.day, 5);
+        // Yesterday's run stands while today's is still to do.
+        assert_eq!(plan.streak("2026-12-22"), 2);
+        assert_eq!(plan.streak("2026-12-23"), 0);
+        assert_eq!(plan.longest_streak(), 3);
+        assert!(plan.read_on("2026-12-21") && !plan.read_on("2026-12-22"));
+        let chapters = plan.chapters_by_day();
+        assert_eq!(chapters.len(), 5);
+        // Genesis 1, Matthew 1, Ezra 1 and Acts 1 on the first day.
+        assert_eq!(chapters["2026-12-10"], 4);
+        // Moved on by hand, the dates are those of the days just before.
+        plan.move_to(10);
+        assert_eq!(plan.chapters_by_day().len(), plan.finished.len().min(9));
     }
 
     #[test]

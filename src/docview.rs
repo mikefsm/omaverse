@@ -490,11 +490,21 @@ pub fn restyle_range(
         buffer.remove_tag_by_name(&format!("b{d}"), &from, &to);
     }
 
+    // What heads the file is out of sight until the caret is put in it,
+    // which is how it is changed here; its title is said above the page.
+    let front_last = lines.iter().rposition(|l| *l == Line::Front).map(|n| n as i32);
+    let front_hidden = front_last.is_some_and(|end| cursor_line > end);
+
     for i in first..=last {
         let Some(line_start) = buffer.iter_at_line(i) else { continue };
         let mut line_end = line_start;
         if !line_end.ends_line() {
             line_end.forward_to_line_end();
+        }
+        if front_hidden && lines[i as usize] == Line::Front {
+            let next = buffer.iter_at_line(i + 1).unwrap_or(line_end);
+            buffer.apply_tag_by_name("marker", &line_start, &next);
+            continue;
         }
         let (hidden, style) = match lines[i as usize] {
             Line::Blank => continue,

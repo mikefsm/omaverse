@@ -36,10 +36,12 @@ struct Inner {
 
     place: gtk::Label,
     bar: gtk::ProgressBar,
-    context: gtk::CenterBox,
-    before: gtk::Button,
+    /// The verse the word is in, with the word marked.
+    context: gtk::Label,
     now: gtk::Label,
-    after: gtk::Button,
+    /// At the foot of the card: the parsing as written, the same in words,
+    /// and what of it is still to choose.
+    summary: gtk::Label,
     /// The fields of the word in hand, made again for each word.
     fields: gtk::Box,
     previous: gtk::Button,
@@ -63,47 +65,60 @@ struct Inner {
 
 impl Stepper {
     pub fn new() -> Stepper {
+        // How far through, at the right above everything.
         let place = gtk::Label::new(None);
-        place.add_css_class("dim-label");
+        place.add_css_class("oma-figures");
+        place.add_css_class("oma-sub");
+        place.set_hexpand(true);
+        place.set_halign(gtk::Align::End);
+        place.set_ellipsize(gtk::pango::EllipsizeMode::Start);
         let bar = gtk::ProgressBar::new();
+        bar.add_css_class("oma-meter");
+        bar.add_css_class("cyan");
+        bar.set_valign(gtk::Align::Center);
+        bar.set_size_request(150, -1);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        top.append(&place);
+        top.append(&bar);
 
-        let before = gtk::Button::new();
-        let after = gtk::Button::new();
-        for near in [&before, &after] {
-            near.add_css_class("flat");
-            near.add_css_class("oma-step-near");
-            near.set_valign(gtk::Align::Center);
-            near.set_hexpand(true);
-        }
-        before.set_halign(gtk::Align::End);
-        after.set_halign(gtk::Align::Start);
-        before.set_tooltip_text(Some("The word before (Page Up)"));
-        after.set_tooltip_text(Some("The word after (Page Down)"));
+        // The verse the word stands in, and then the word itself, large.
+        let context = gtk::Label::new(None);
+        context.add_css_class("oma-step-verse");
+        context.set_wrap(true);
+        context.set_justify(gtk::Justification::Center);
+        context.set_margin_top(14);
+        context.set_tooltip_text(Some("The verse the word is in. Page Up and Page Down go from word to word"));
         let now = gtk::Label::new(None);
         now.add_css_class("oma-step-word");
         now.set_selectable(true);
-        // The word in hand is in the middle whatever is either side of it.
-        let context = gtk::CenterBox::new();
-        context.set_margin_top(18);
-        context.set_margin_bottom(14);
-        before.set_margin_end(28);
-        after.set_margin_start(28);
-        context.set_start_widget(Some(&before));
-        context.set_center_widget(Some(&now));
-        context.set_end_widget(Some(&after));
+        now.set_margin_bottom(10);
+
+        let summary = gtk::Label::new(None);
+        summary.set_wrap(true);
+        summary.set_xalign(0.0);
+        summary.set_margin_top(10);
+        summary.add_css_class("oma-step-summary");
 
         let fields = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        fields.add_css_class("oma-card");
         let chips = gtk::Box::new(gtk::Orientation::Vertical, 4);
 
         let previous = gtk::Button::with_label("Previous");
+        previous.add_css_class("oma-plain");
+        previous.set_tooltip_text(Some("The word before (Page Up)"));
+        let restart = gtk::Button::with_label("Start this word over");
+        restart.add_css_class("oma-ghost");
+        restart.set_tooltip_text(Some("Clear the parsing chosen for this word, every part of it"));
         let unfinished = gtk::Button::with_label("Next unfinished");
         unfinished.set_tooltip_text(Some("The next word with no gloss or no parsing"));
+        unfinished.add_css_class("oma-plain");
         let next = gtk::Button::with_label("Next");
-        next.add_css_class("suggested-action");
+        next.add_css_class("oma-primary");
         next.set_tooltip_text(Some("The word after (Enter)"));
         let steps = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         steps.set_margin_top(14);
         steps.append(&previous);
+        steps.append(&restart);
         let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         gap.set_hexpand(true);
         steps.append(&gap);
@@ -123,13 +138,13 @@ impl Stepper {
         column.set_margin_bottom(32);
         column.set_margin_start(18);
         column.set_margin_end(18);
-        column.append(&place);
-        column.append(&bar);
+        column.append(&top);
         column.append(&context);
+        column.append(&now);
         column.append(&fields);
         column.append(&steps);
 
-        let clamp = adw::Clamp::builder().maximum_size(680).child(&column).build();
+        let clamp = adw::Clamp::builder().maximum_size(760).child(&column).build();
         let root = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
@@ -144,9 +159,8 @@ impl Stepper {
             place,
             bar,
             context,
-            before: before.clone(),
             now,
-            after: after.clone(),
+            summary,
             fields,
             previous: previous.clone(),
             next: next.clone(),
@@ -160,9 +174,19 @@ impl Stepper {
             on_change: RefCell::new(None),
         });
 
-        for (button, by) in [(&previous, -1isize), (&before, -1), (&after, 1)] {
+        {
             let me = inner.clone();
-            button.connect_clicked(move |_| me.step(by));
+            previous.connect_clicked(move |_| me.step(-1));
+        }
+        {
+            let me = inner.clone();
+            restart.connect_clicked(move |_| {
+                me.earlier.borrow_mut().clear();
+                me.picks.borrow_mut().clear();
+                me.write_parse();
+                let me = me.clone();
+                glib::idle_add_local_once(move || me.fill_chips());
+            });
         }
         {
             let me = inner.clone();
@@ -306,29 +330,41 @@ impl Inner {
                 f(&id, "lemma", &key);
             }
         }
-        let (word, count, before, after) = {
+        let (word, count, verse_markup) = {
             let words = self.words.borrow();
             let Some(word) = words.get(at).cloned() else { return };
-            let near = |n: Option<usize>| {
-                n.and_then(|n| words.get(n)).map(|w| w.text.clone()).unwrap_or_default()
+            // The words of the same verse, or where the sheet has no verses
+            // the few either side.
+            let near: Vec<usize> = match &word.verse {
+                Some(verse) => (0..words.len()).filter(|n| words[*n].verse.as_ref() == Some(verse)).collect(),
+                None => (at.saturating_sub(6)..(at + 7).min(words.len())).collect(),
             };
-            (word, words.len(), near(at.checked_sub(1)), near(Some(at + 1)))
+            let markup: Vec<String> = near
+                .iter()
+                .map(|n| {
+                    let text = glib::markup_escape_text(&words[*n].text).to_string();
+                    match *n == at {
+                        true => format!("<span weight='bold' underline='single'>{text}</span>"),
+                        false => format!("<span alpha='78%'>{text}</span>"),
+                    }
+                })
+                .collect();
+            (word, words.len(), markup.join(" "))
         };
 
         let verse = word.verse.as_deref().map(|v| format!(" · {v}")).unwrap_or_default();
         self.place.set_text(&format!("Word {} of {count}{verse}", at + 1));
         self.bar.set_fraction((at + 1) as f64 / count.max(1) as f64);
         self.now.set_text(&word.text);
-        self.before.set_label(&before);
-        self.after.set_label(&after);
-        // A neighbour that is not there keeps its room, so the word in the
-        // middle stays in the middle.
-        self.before.set_opacity(if before.is_empty() { 0.0 } else { 1.0 });
-        self.after.set_opacity(if after.is_empty() { 0.0 } else { 1.0 });
-        self.before.set_sensitive(!before.is_empty());
-        self.after.set_sensitive(!after.is_empty());
+        self.context.set_markup(&verse_markup);
         self.previous.set_sensitive(at > 0);
 
+        // What is kept from word to word is taken out of the old card first.
+        for kept in [self.verdict.upcast_ref::<gtk::Widget>(), self.chips.upcast_ref(), self.summary.upcast_ref()] {
+            if let Some(parent) = kept.parent().and_downcast::<gtk::Box>() {
+                parent.remove(kept);
+            }
+        }
         while let Some(child) = self.fields.first_child() {
             self.fields.remove(&child);
         }
@@ -343,12 +379,22 @@ impl Inner {
             }
         }
         let mut first: Option<gtk::Entry> = None;
+        // The gloss and the dictionary form side by side, and the rest under.
+        let pair = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        pair.set_homogeneous(true);
+        self.fields.append(&pair);
         for name in names {
+            let cell = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            if name == "gloss" || name == "lemma" {
+                pair.append(&cell);
+            } else {
+                self.fields.append(&cell);
+            }
             let caption = gtk::Label::new(Some(&caption_for(&name)));
-            caption.add_css_class("oma-group");
+            caption.add_css_class("oma-eyebrow");
             caption.set_halign(gtk::Align::Start);
-            caption.set_margin_top(8);
-            self.fields.append(&caption);
+            caption.set_margin_top(4);
+            cell.append(&caption);
 
             let entry = gtk::Entry::builder()
                 .text(word.field(&name).unwrap_or(""))
@@ -356,14 +402,14 @@ impl Inner {
                 .build();
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             line.append(&entry);
-            self.fields.append(&line);
+            cell.append(&line);
 
             // The dictionary form is there already, and out of sight until
             // it is asked for, so that it can be thought of first.
             if name == "lemma" && word.key("lemma").is_some() {
                 entry.set_visible(false);
                 let hidden = gtk::Label::new(Some("Filled in from the text"));
-                hidden.add_css_class("dim-label");
+                hidden.add_css_class("oma-sub");
                 hidden.set_halign(gtk::Align::Start);
                 hidden.set_hexpand(true);
                 line.prepend(&hidden);
@@ -396,7 +442,7 @@ impl Inner {
                     .build();
                 reveal.add_css_class("flat");
                 line.append(&reveal);
-                self.fields.append(&said);
+                cell.append(&said);
                 reveal.connect_clicked(move |_| said.set_visible(!said.is_visible()));
             }
 
@@ -429,8 +475,9 @@ impl Inner {
                 *self.parse.borrow_mut() = Some(entry.clone());
                 // What is said of the parsing goes under it, where it is
                 // being looked at.
-                self.fields.append(&self.verdict);
-                self.fields.append(&self.chips);
+                cell.append(&self.verdict);
+                cell.append(&self.chips);
+                cell.append(&self.summary);
                 self.read_parse(word.parse.as_deref().unwrap_or(""));
                 self.fill_chips();
             }
@@ -484,6 +531,7 @@ impl Inner {
             return;
         }
         let picks = self.picks.borrow().clone();
+        self.say_summary();
         for group in parsing::groups(language, &picks) {
             let caption = gtk::Label::new(Some(group.name));
             caption.add_css_class("oma-step-ask");
@@ -535,13 +583,9 @@ impl Inner {
             "Keep what is chosen and parse another part of the same word, as for a prefix or a suffix",
         ));
         another.set_sensitive(!picks.is_empty());
-        let clear = gtk::Button::with_label("Start over");
-        clear.set_sensitive(!picks.is_empty() || !self.earlier.borrow().is_empty());
-        for b in [&another, &clear] {
-            b.add_css_class("flat");
-            b.set_focus_on_click(false);
-            more.append(b);
-        }
+        another.add_css_class("flat");
+        another.set_focus_on_click(false);
+        more.append(&another);
         self.chips.append(&more);
         {
             let me = self.clone();
@@ -555,15 +599,55 @@ impl Inner {
                 glib::idle_add_local_once(move || me.fill_chips());
             });
         }
-        {
-            let me = self.clone();
-            clear.connect_clicked(move |_| {
-                me.earlier.borrow_mut().clear();
-                me.picks.borrow_mut().clear();
-                me.write_parse();
-                let me = me.clone();
-                glib::idle_add_local_once(move || me.fill_chips());
-            });
+    }
+
+    /// The parsing as it is written, the same in words, and what there is
+    /// still to choose.
+    fn say_summary(&self) {
+        let language = self.language.get();
+        let picks = self.picks.borrow();
+        let code = parsing::spell(language, &picks);
+        if language == Language::Other || (code.is_empty() && self.earlier.borrow().is_empty()) {
+            self.summary.set_visible(false);
+            return;
+        }
+        let escape = |text: &str| glib::markup_escape_text(text).to_string();
+        let mut parts = self.earlier.borrow().clone();
+        if !code.is_empty() {
+            parts.push(code.clone());
+        }
+        let mut said = format!("<tt>{}</tt>", escape(&parts.join(" + ")));
+        if let Some(words) = parsing::in_words(language, &code) {
+            said.push_str(&format!("   {}", escape(&words)));
+        }
+        let left: Vec<String> = parsing::groups(language, &picks)
+            .iter()
+            .filter(|group| !picks.iter().any(|(name, _)| *name == group.name))
+            .map(|group| group.name.to_lowercase())
+            .collect();
+        if !picks.is_empty() && !left.is_empty() {
+            said.push_str(&format!(
+                "   <span weight='bold' foreground='{}'>{} still to choose</span>",
+                self.amber(),
+                escape(&left.join(", "))
+            ));
+        }
+        self.summary.set_markup(&said);
+        self.summary.set_visible(true);
+    }
+
+    /// The theme's amber, as markup wants it.
+    fn amber(&self) -> String {
+        #[allow(deprecated)]
+        let found = self.summary.style_context().lookup_color("oma_amber");
+        match found {
+            Some(c) => format!(
+                "#{:02x}{:02x}{:02x}",
+                (c.red() * 255.0) as u8,
+                (c.green() * 255.0) as u8,
+                (c.blue() * 255.0) as u8
+            ),
+            None => "#b58900".to_string(),
         }
     }
 }

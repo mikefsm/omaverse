@@ -196,7 +196,48 @@ struct Row {
     speaker: String,
     place: String,
     tags: String,
+    /// How many words of it are written, where it has a page to be written
+    /// on, and how many it is meant to come to, where that has been said.
+    words: Option<usize>,
+    goal: Option<u32>,
     from: From,
+}
+
+/// How far along a sermon is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// Its day is past.
+    Preached,
+    /// It has come to its length.
+    Ready,
+    /// This much of its length is written, in hundredths.
+    Writing(u8),
+    /// It has words but no length to measure them against.
+    Words(usize),
+    NotBegun,
+    /// It has no page in the Library, so there is nothing to count.
+    Unknown,
+}
+
+/// Called with the day of a week that is to be planned.
+type OnPlan = Rc<RefCell<Option<Box<dyn Fn(i64)>>>>;
+
+/// A sermon's standing, from its day, its words and its length. A week with
+/// nothing in it has none.
+fn status(row: &Row, today: i64) -> Option<Status> {
+    if row.from == From::Open {
+        return None;
+    }
+    if row.day.is_some_and(|day| day < today) {
+        return Some(Status::Preached);
+    }
+    Some(match (row.words, row.goal) {
+        (None, _) => Status::Unknown,
+        (Some(0), _) => Status::NotBegun,
+        (Some(words), Some(goal)) if goal > 0 && words >= goal as usize => Status::Ready,
+        (Some(words), Some(goal)) if goal > 0 => Status::Writing((words * 100 / goal as usize).min(99) as u8),
+        (Some(words), _) => Status::Words(words),
+    })
 }
 
 fn join(parts: &[&str], with: &str) -> String {
@@ -224,6 +265,12 @@ fn sermons(groups: &[library::Group], own: &[Entry]) -> Vec<Row> {
                 speaker: String::new(),
                 place: String::new(),
                 tags: p.tags.join(", "),
+                words: Some(
+                    std::fs::read_to_string(worked.dir.join(p.main_name()))
+                        .map(|text| crate::writer::word_count(&text))
+                        .unwrap_or(0),
+                ),
+                goal: p.word_goal,
                 from: From::Passage(worked.dir.clone()),
             };
             if p.preached.is_empty() {
@@ -252,6 +299,8 @@ fn sermons(groups: &[library::Group], own: &[Entry]) -> Vec<Row> {
             speaker: entry.speaker.clone(),
             place: entry.place.clone(),
             tags: entry.tags.join(", "),
+            words: None,
+            goal: None,
             from: From::Own(n),
         });
     }
@@ -345,6 +394,8 @@ fn year_table(all: &[Row], year: i64) -> Vec<Row> {
                 speaker: String::new(),
                 place: String::new(),
                 tags: String::new(),
+                words: None,
+                goal: None,
                 from: From::Open,
             });
         }
@@ -360,6 +411,83 @@ fn year_table(all: &[Row], year: i64) -> Vec<Row> {
     }
     out.extend(waiting);
     out
+}
+
+/// A click on the wheel gives it the keys.
+fn click_focus(wheel: &gtk::DrawingArea) {
+    let click = gtk::GestureClick::new();
+    let area = wheel.clone();
+    click.connect_pressed(move |_, _, _, _| {
+        area.grab_focus();
+    });
+    wheel.add_controller(click);
+}
+
+/// The series of the year, the one with most sermons first.
+fn series_of(rows: &[Row]) -> Vec<(String, usize)> {
+    let mut series: Vec<(String, usize)> = Vec::new();
+    for row in rows.iter().filter(|row| row.week.is_some() && row.from != From::Open && !row.series.is_empty()) {
+        match series.iter_mut().find(|(name, _)| *name == row.series) {
+            Some((_, count)) => *count += 1,
+            None => series.push((row.series.clone(), 1)),
+        }
+    }
+    series.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    series
+}
+
+/// The theme's colours for the series, in the order they are given out, and
+/// the fixed ones where the theme cannot be asked.
+fn series_colours(area: &gtk::DrawingArea) -> Vec<(f64, f64, f64)> {
+    #[allow(deprecated)]
+    let context = area.style_context();
+    let found: Vec<(f64, f64, f64)> = ["oma_blue", "oma_purple", "oma_green", "oma_orange", "oma_cyan", "oma_amber"]
+        .iter()
+        .filter_map(|name| {
+            #[allow(deprecated)]
+            let colour = context.lookup_color(name)?;
+            Some((colour.red() as f64, colour.green() as f64, colour.blue() as f64))
+        })
+        .collect();
+    if found.len() == COLOURS.len() {
+        found
+    } else {
+        COLOURS.to_vec()
+    }
+}
+
+/// One of the theme's colours, or this one where the theme cannot be asked.
+fn theme_colour(area: &gtk::DrawingArea, name: &str, or: (f64, f64, f64)) -> (f64, f64, f64) {
+    #[allow(deprecated)]
+    let found = area.style_context().lookup_color(name);
+    found.map_or(or, |c| (c.red() as f64, c.green() as f64, c.blue() as f64))
+}
+
+/// A standing in words, and how it is dressed.
+fn said_status(standing: Option<Status>) -> (String, &'static str) {
+    match standing {
+        None => (String::new(), ""),
+        Some(Status::Preached) => ("Preached".to_string(), "oma-pill quiet"),
+        Some(Status::Ready) => ("✓ Ready".to_string(), "oma-pill green"),
+        Some(Status::Writing(percent)) => (format!("{percent}%"), "oma-figures"),
+        Some(Status::Words(words)) => (format!("{words} words"), "oma-figures"),
+        Some(Status::NotBegun) => ("Not begun".to_string(), "oma-pill cyan"),
+        Some(Status::Unknown) => ("—".to_string(), "oma-figures"),
+    }
+}
+
+/// The counts at the foot: what has been preached this year, what is still
+/// to come, and how many of the next eight Sundays' weeks have nothing.
+fn foot_counts(all: &[Row], now: i64) -> String {
+    let year = day_of(now).0;
+    let preached = all.iter().filter(|row| row.day.is_some_and(|day| day < now && day_of(day).0 == year)).count();
+    let coming = all.iter().filter(|row| row.day.is_some_and(|day| day >= now)).count();
+    let week = now - weekday(now) as i64;
+    let open = (0..8)
+        .map(|n| week + 7 * n)
+        .filter(|start| !all.iter().any(|row| row.day.is_some_and(|day| day >= *start && day < start + 7)))
+        .count();
+    format!("{preached} preached this year · {coming} coming · {open} of the next 8 weeks unplanned")
 }
 
 // ---- the page ------------------------------------------------------------
@@ -401,6 +529,15 @@ struct Inner {
     year_label: gtk::Label,
     open_btn: gtk::Button,
     details_btn: gtk::Button,
+    /// Beside the table: what is picked, said in full.
+    detail: gtk::Box,
+    /// What the wheel's rings and colours are, shown with the wheel.
+    legend: gtk::Box,
+    plan_btn: gtk::Button,
+    /// The counts at the foot.
+    counts: gtk::Label,
+    /// What a week's own "Plan" button asks, with the week's day.
+    on_plan: OnPlan,
     ask: RefCell<Option<Box<dyn Fn(Ask)>>>,
 }
 
@@ -429,14 +566,36 @@ fn column(title: &str, wide: bool, strong: bool, show: fn(&Row) -> String) -> gt
         label.set_tooltip_text(Some(&text).filter(|t| !t.is_empty()).map(|t| t.as_str()));
         label.set_text(&text);
         if row.from == From::Open {
-            label.add_css_class("dim-label");
+            label.add_css_class("oma-sub");
         } else {
-            label.remove_css_class("dim-label");
+            label.remove_css_class("oma-sub");
+        }
+        // The first week of a month stands out from the rest of it, so the
+        // months can be told apart down the column.
+        if strong && row.first && row.week.is_some_and(|week| day_of(week).2 <= 7) {
+            label.add_css_class("oma-monthstart");
+        } else {
+            label.remove_css_class("oma-monthstart");
+        }
+        // This week's line is marked at its edge.
+        let now = today();
+        if strong && row.week == Some(now - weekday(now) as i64) {
+            label.add_css_class("oma-thisweek");
+        } else {
+            label.remove_css_class("oma-thisweek");
         }
     });
     let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
     column.set_resizable(true);
     column.set_expand(wide);
+    // Wide enough for what it holds, and no wider than the page can spare.
+    column.set_fixed_width(match title {
+        "Week" => 106,
+        "Day" => 98,
+        "Series" => 76,
+        "Passage" => 88,
+        _ => -1,
+    });
     column
 }
 
@@ -450,28 +609,142 @@ impl Sermons {
         table.set_show_row_separators(true);
         table.add_css_class("oma-sermons");
         table.append_column(&column("Week", false, true, |row| match (row.first, row.week, row.day) {
+            // The first week of a month says which month it is.
             (true, Some(week), _) => week_label(week),
             (true, None, None) => "No day yet".to_string(),
             _ => String::new(),
         }));
         table.append_column(&column("Day", false, false, |row| row.day.map(day_label).unwrap_or_default()));
-        table.append_column(&column("Kind", false, false, |row| row.kind.clone()));
-        table.append_column(&column("Title", true, false, |row| match row.from {
-            From::Open => "—".to_string(),
-            _ if row.title.is_empty() => "Untitled".to_string(),
-            _ => row.title.clone(),
-        }));
+
+        // The title, with what kind of teaching it is where that is not a
+        // sermon, and for a week with nothing in it a way to plan it.
+        let on_plan: OnPlan = Rc::new(RefCell::new(None));
+        let factory = gtk::SignalListItemFactory::new();
+        {
+            let on_plan = on_plan.clone();
+            factory.connect_setup(move |_, item| {
+                let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+                let title = gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::End).build();
+                let kind = gtk::Label::new(None);
+                kind.add_css_class("oma-pill");
+                kind.add_css_class("purple");
+                kind.set_valign(gtk::Align::Center);
+                let plan = gtk::Button::with_label("+ Plan");
+                plan.add_css_class("oma-ghost");
+                plan.set_valign(gtk::Align::Center);
+                plan.set_tooltip_text(Some("Plan a sermon or a study for this week"));
+                let on_plan = on_plan.clone();
+                plan.connect_clicked(move |button| {
+                    let day = button.widget_name().parse::<i64>().ok();
+                    if let (Some(day), Some(f)) = (day, on_plan.borrow().as_ref()) {
+                        f(day);
+                    }
+                });
+                let cell = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                cell.append(&title);
+                cell.append(&kind);
+                cell.append(&plan);
+                item.set_child(Some(&cell));
+            });
+        }
+        factory.connect_bind(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+            let Some(cell) = item.child() else { return };
+            let Some(held) = item.item().and_downcast::<glib::BoxedAnyObject>() else { return };
+            let row = held.borrow::<Row>();
+            let (Some(title), Some(plan)) = (cell.first_child(), cell.last_child()) else { return };
+            let Some(kind) = title.next_sibling() else { return };
+            let (Some(title), Some(kind)) = (title.downcast_ref::<gtk::Label>(), kind.downcast_ref::<gtk::Label>())
+            else {
+                return;
+            };
+            let open = row.from == From::Open;
+            let said = match row.from {
+                From::Open => "Nothing planned".to_string(),
+                _ if row.title.is_empty() => "Untitled".to_string(),
+                _ => row.title.clone(),
+            };
+            title.set_text(&said);
+            title.set_tooltip_text(Some(&said));
+            if open {
+                title.remove_css_class("oma-passage");
+                title.add_css_class("oma-sub");
+                title.add_css_class("oma-small");
+            } else {
+                title.add_css_class("oma-passage");
+                title.remove_css_class("oma-sub");
+                title.remove_css_class("oma-small");
+            }
+            kind.set_text(&row.kind);
+            kind.set_visible(!open && row.kind != passage::SERMON);
+            plan.set_visible(open && row.day.is_some());
+            plan.set_widget_name(&row.day.map(|d| d.to_string()).unwrap_or_default());
+        });
+        let title_column = gtk::ColumnViewColumn::new(Some("Title"), Some(factory));
+        title_column.set_resizable(true);
+        title_column.set_expand(true);
+        table.append_column(&title_column);
         table.append_column(&column("Series", false, false, |row| row.series.clone()));
         table.append_column(&column("Passage", false, false, |row| row.passage.clone()));
-        table.append_column(&column("Readings", false, false, |row| row.readings.clone()));
-        table.append_column(&column("Speaker", false, false, |row| row.speaker.clone()));
-        table.append_column(&column("Place", false, false, |row| row.place.clone()));
-        table.append_column(&column("Tags", false, false, |row| row.tags.clone()));
-        let table_scroll = gtk::ScrolledWindow::builder().vexpand(true).hexpand(true).child(&table).build();
+
+        // How far along it is: a bar while it is being written, and words
+        // for the rest.
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("oma-meter");
+            bar.add_css_class("amber");
+            bar.set_valign(gtk::Align::Center);
+            bar.set_size_request(44, -1);
+            let said = gtk::Label::new(None);
+            said.set_valign(gtk::Align::Center);
+            let cell = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            cell.append(&bar);
+            cell.append(&said);
+            item.set_child(Some(&cell));
+        });
+        factory.connect_bind(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+            let Some(cell) = item.child() else { return };
+            let Some(held) = item.item().and_downcast::<glib::BoxedAnyObject>() else { return };
+            let row = held.borrow::<Row>();
+            let (Some(bar), Some(said)) = (cell.first_child(), cell.last_child()) else { return };
+            let (Some(bar), Some(said)) = (bar.downcast_ref::<gtk::ProgressBar>(), said.downcast_ref::<gtk::Label>())
+            else {
+                return;
+            };
+            let standing = status(&row, today());
+            let (text, class) = said_status(standing);
+            for class in ["oma-pill", "green", "quiet", "cyan", "oma-figures"] {
+                said.remove_css_class(class);
+            }
+            for part in class.split_whitespace() {
+                said.add_css_class(part);
+            }
+            said.set_text(&text);
+            said.set_visible(!text.is_empty());
+            match standing {
+                Some(Status::Writing(percent)) => {
+                    bar.set_fraction(percent as f64 / 100.0);
+                    bar.set_visible(true);
+                }
+                _ => bar.set_visible(false),
+            }
+        });
+        let status_column = gtk::ColumnViewColumn::new(Some("Status"), Some(factory));
+        status_column.set_resizable(true);
+        status_column.set_fixed_width(92);
+        table.append_column(&status_column);
+                let table_scroll = gtk::ScrolledWindow::builder().vexpand(true).hexpand(true).child(&table).build();
 
         let wheel = gtk::DrawingArea::builder().vexpand(true).hexpand(true).build();
-        wheel.set_content_width(520);
-        wheel.set_content_height(520);
+        wheel.set_content_width(360);
+        wheel.set_content_height(360);
+        // It takes the keys, and shows that it has them.
+        wheel.set_focusable(true);
+        wheel.add_css_class("oma-wheel");
+        wheel.set_tooltip_text(Some("Click a week to pick it, twice to open it. The arrow keys go week to week, and Enter opens"));
 
         let views = gtk::Stack::new();
         views.add_named(&table_scroll, Some("table"));
@@ -479,6 +752,22 @@ impl Sermons {
 
         // Above them: the year, the choice between the two, and what can be
         // done with the sermon that is picked.
+        // Beside either: what is picked, in full, and what can be done with it.
+        let detail = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let plan_btn = gtk::Button::with_label("Plan this week");
+        plan_btn.add_css_class("oma-secondary");
+        plan_btn.set_tooltip_text(Some("Put a sermon or a study on this week"));
+        let side = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        side.add_css_class("oma-side");
+        side.append(&detail);
+        let side_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&side)
+            .build();
+        side_scroll.set_size_request(244, -1);
+        // What is in it may ask for room; the pane does not.
+        side_scroll.set_hexpand(false);
+
         let earlier = gtk::Button::from_icon_name("go-previous-symbolic");
         earlier.set_tooltip_text(Some("The year before"));
         let later = gtk::Button::from_icon_name("go-next-symbolic");
@@ -498,36 +787,75 @@ impl Sermons {
         let filter = gtk::DropDown::from_strings(&["Everything"]);
         filter.set_tooltip_text(Some("Show everything, or one kind alone. A week stands open when it has none of what is shown"));
         filter.set_margin_start(12);
-        let open_btn = gtk::Button::with_label("Open");
+        let open_btn = gtk::Button::with_label("Keep writing");
+        open_btn.add_css_class("oma-secondary");
         open_btn.set_tooltip_text(Some("Open the sermon or study that is picked, to write it"));
-        let new_btn = gtk::Button::with_label("New…");
+        let new_btn = gtk::Button::with_label("New sermon or study");
         new_btn.set_tooltip_text(Some("Begin a sermon or a study in the Library, with a page to write it on"));
-        let details_btn = gtk::Button::with_label("Details…");
+        let details_btn = gtk::Button::with_label("Details");
+        details_btn.add_css_class("oma-plain");
         details_btn.set_tooltip_text(Some("Its day, series, readings and the rest (Enter)"));
+        side.append(&open_btn);
+        side.append(&details_btn);
+        side.append(&plan_btn);
+        // With the wheel: what its rings are, and which colour is which.
+        let legend = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        legend.set_margin_top(14);
+        legend.set_visible(false);
+        side.append(&legend);
+        let this_week = gtk::Button::from_icon_name("go-jump-symbolic");
+        this_week.set_tooltip_text(Some("Jump to this week"));
+        for button in [&earlier, &later, &this_week] {
+            button.add_css_class("oma-narrow");
+        }
         let add_btn = gtk::Button::with_label("Add to the calendar");
         add_btn.set_tooltip_text(Some("A sermon or study that has no place in the Library: a guest, a funeral, a week not yet chosen"));
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        bar.set_margin_top(8);
-        bar.set_margin_bottom(8);
-        bar.set_margin_start(12);
-        bar.set_margin_end(12);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        bar.add_css_class("oma-bar");
         bar.append(&earlier);
         bar.append(&year_label);
         bar.append(&later);
         bar.append(&which);
         bar.append(&filter);
+        bar.append(&this_week);
         bar.append(&space);
-        bar.append(&open_btn);
-        bar.append(&details_btn);
         bar.append(&add_btn);
         bar.append(&new_btn);
-        new_btn.add_css_class("suggested-action");
-        which.set_margin_start(12);
+        add_btn.add_css_class("oma-plain");
+        new_btn.add_css_class("oma-primary");
+        which.set_margin_start(8);
+        filter.set_margin_start(4);
+        let bar_scroll = gtk::ScrolledWindow::builder().vscrollbar_policy(gtk::PolicyType::Never).child(&bar).build();
 
+        let counts = gtk::Label::new(None);
+        counts.set_hexpand(true);
+        counts.set_halign(gtk::Align::Start);
+        counts.set_ellipsize(pango::EllipsizeMode::End);
+        let foot = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        foot.add_css_class("oma-status");
+        foot.append(&counts);
+
+        let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        middle.set_vexpand(true);
+        middle.append(&views);
+        middle.append(&side_scroll);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&bar_scroll);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        body.append(&middle);
+        body.append(&foot);
+        // In a narrow window the table has the width to itself.
+        let bin = adw::BreakpointBin::builder().child(&body).vexpand(true).build();
+        bin.set_size_request(340, 300);
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            720.0,
+            adw::LengthUnit::Px,
+        ));
+        narrow.add_setter(&side_scroll, "visible", Some(&false.to_value()));
+        bin.add_breakpoint(narrow);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&bar);
-        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        root.append(&views);
+        root.append(&bin);
 
         let inner = Rc::new(Inner {
             root: root.clone(),
@@ -549,8 +877,33 @@ impl Sermons {
             year_label,
             open_btn: open_btn.clone(),
             details_btn: details_btn.clone(),
+            detail,
+            legend: legend.clone(),
+            plan_btn: plan_btn.clone(),
+            counts,
+            on_plan: on_plan.clone(),
             ask: RefCell::new(None),
         });
+        {
+            let me = inner.clone();
+            *inner.on_plan.borrow_mut() = Some(Box::new(move |day| me.edit(None, Some(day))));
+            let me = inner.clone();
+            plan_btn.connect_clicked(move |_| {
+                if let Some(at) = me.chosen() {
+                    me.act(at);
+                }
+            });
+            let me = inner.clone();
+            this_week.connect_clicked(move |_| {
+                // This week is in this year, whichever is showing.
+                let year = day_of(today()).0;
+                if me.year.get() != year {
+                    me.year.set(year);
+                    me.fill();
+                }
+                me.go_to_today();
+            });
+        }
 
         {
             let me = inner.clone();
@@ -572,8 +925,10 @@ impl Sermons {
                 me.fill();
             });
             let views = views.clone();
+            let legend = legend.clone();
             as_wheel.connect_toggled(move |b| {
                 views.set_visible_child_name(if b.is_active() { "wheel" } else { "table" });
+                legend.set_visible(b.is_active());
             });
         }
         {
@@ -639,6 +994,39 @@ impl Sermons {
                 }
             });
             wheel.add_controller(click);
+            let me = inner.clone();
+            click_focus(&wheel);
+            let keys = gtk::EventControllerKey::new();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                let by: i64 = match key {
+                    gtk::gdk::Key::Right | gtk::gdk::Key::Down => 1,
+                    gtk::gdk::Key::Left | gtk::gdk::Key::Up => -1,
+                    gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                        if let Some(at) = me.chosen() {
+                            me.act(at);
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    _ => return glib::Propagation::Proceed,
+                };
+                // From the week picked to the one beside it, and from none
+                // to the first.
+                let weeks = me.weeks.borrow().clone();
+                let now = me
+                    .chosen()
+                    .and_then(|at| me.rows.borrow()[at].week)
+                    .and_then(|start| weeks.iter().position(|w| *w == start));
+                let to = match now {
+                    Some(week) => (week as i64 + by).clamp(0, weeks.len() as i64 - 1) as usize,
+                    None => 0,
+                };
+                let at = weeks.get(to).and_then(|start| me.rows.borrow().iter().position(|row| row.week == Some(*start)));
+                if let Some(at) = at {
+                    me.selection.set_selected(at as u32);
+                }
+                glib::Propagation::Stop
+            });
+            wheel.add_controller(keys);
         }
         inner.picked();
         Sermons { root, inner }
@@ -727,6 +1115,7 @@ impl Inner {
         }
         let all = of_kind(&all, self.only.borrow().as_deref());
         let rows = year_table(&all, self.year.get());
+        self.counts.set_text(&foot_counts(&all, today()));
         let kept = self.chosen().map(|at| {
             let row = &self.rows.borrow()[at];
             (row.day, row.from.clone())
@@ -743,10 +1132,83 @@ impl Inner {
                 .position(|row| row.day == day && row.from == from)
                 .or_else(|| rows.iter().position(|row| row.day == day && day.is_some()))
         });
+        self.say_legend(&rows);
         *self.rows.borrow_mut() = rows;
         self.selection.set_selected(again.map_or(gtk::INVALID_LIST_POSITION, |at| at as u32));
         self.picked();
         self.wheel.queue_draw();
+    }
+
+    /// Say what the wheel's rings and colours are, and say the year in words
+    /// for whoever cannot see the wheel.
+    fn say_legend(&self, rows: &[Row]) {
+        while let Some(child) = self.legend.first_child() {
+            self.legend.remove(&child);
+        }
+        let line = |text: &str, classes: &[&str]| {
+            let label = gtk::Label::new(Some(text));
+            for class in classes {
+                label.add_css_class(class);
+            }
+            label.set_wrap(true);
+            label.set_xalign(0.0);
+            label.set_max_width_chars(26);
+            label
+        };
+        self.legend.append(&line("THE WHEEL", &["oma-eyebrow"]));
+        self.legend.append(&line(
+            "The rim is the months, with this month coloured and a dot at today. The ring inside it is the weeks: \
+             coloured where something is planned. Inside that, each series runs in a ring of its own.",
+            &["oma-sub", "oma-small"],
+        ));
+        let series = series_of(rows);
+        let colours = series_colours(&self.wheel);
+        let planned = self.weeks.borrow().iter().filter(|w| rows.iter().any(|r| r.week == Some(**w) && r.from != From::Open)).count();
+        let weeks = self.weeks.borrow().len();
+        let key = |colour: Option<(f64, f64, f64)>, name: &str, count: usize| {
+            let dot = gtk::DrawingArea::new();
+            dot.set_content_width(14);
+            dot.set_content_height(14);
+            dot.set_valign(gtk::Align::Center);
+            dot.set_draw_func(move |area, cr, w, h| {
+                match colour {
+                    Some((red, green, blue)) => cr.set_source_rgb(red, green, blue),
+                    None => {
+                        let ink = area.color();
+                        cr.set_source_rgba(ink.red() as f64, ink.green() as f64, ink.blue() as f64, 0.2)
+                    }
+                }
+                cr.rectangle(0.0, 0.0, w as f64, h as f64);
+                let _ = cr.fill();
+            });
+            let said = gtk::Label::new(Some(name));
+            said.set_hexpand(true);
+            said.set_halign(gtk::Align::Start);
+            said.set_ellipsize(pango::EllipsizeMode::End);
+            said.set_tooltip_text(Some(name));
+            let number = gtk::Label::new(Some(&count.to_string()));
+            number.add_css_class("oma-figures");
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.append(&dot);
+            row.append(&said);
+            row.append(&number);
+            row
+        };
+        if !series.is_empty() {
+            let head = line("SERIES", &["oma-eyebrow"]);
+            head.set_margin_top(8);
+            self.legend.append(&head);
+        }
+        for (at, (name, count)) in series.iter().enumerate() {
+            self.legend.append(&key(Some(colours[at % colours.len()]), name, *count));
+        }
+        self.legend.append(&key(None, "Nothing planned", weeks - planned));
+
+        let mut said = format!("The year {} as a wheel: {planned} of {weeks} weeks planned", self.year.get());
+        for (name, count) in &series {
+            said.push_str(&format!("; {name}, {count}"));
+        }
+        self.wheel.update_property(&[gtk::accessible::Property::Label(&said)]);
     }
 
     /// Pick this week, where the year is this one, and bring it into sight.
@@ -760,18 +1222,115 @@ impl Inner {
         self.selection.set_selected(at as u32);
         // Once the table has been laid out, which it has not been yet when
         // the page is first shown.
-        let table = self.table.clone();
-        glib::idle_add_local_once(move || {
-            table.scroll_to(at.saturating_sub(6) as u32, None, gtk::ListScrollFlags::NONE, None);
-        });
+        // The week is brought to the top third of what can be seen: asked
+        // for a few lines early, and asked again once the page has its size.
+        let lines = self.rows.borrow().len().max(1);
+        for wait in [0u64, 250, 900] {
+            let table = self.table.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(wait), move || {
+                let Some(scroll) = table.parent().and_downcast::<gtk::ScrolledWindow>() else { return };
+                let moves = scroll.vadjustment();
+                let each = moves.upper() / lines as f64;
+                moves.set_value((at.saturating_sub(3) as f64 * each).min(moves.upper() - moves.page_size()).max(0.0));
+            });
+        }
     }
 
     /// What is picked has changed: say what can be done with it.
     fn picked(&self) {
-        let from = self.chosen().map(|at| self.rows.borrow()[at].from.clone());
-        self.open_btn.set_sensitive(matches!(from, Some(From::Passage(_))));
-        self.details_btn.set_sensitive(matches!(from, Some(From::Passage(_) | From::Own(_))));
+        let row = self.chosen().and_then(|at| self.rows.borrow().get(at).cloned());
+        let from = row.as_ref().map(|row| row.from.clone());
+        self.open_btn.set_visible(matches!(from, Some(From::Passage(_))));
+        self.details_btn.set_visible(matches!(from, Some(From::Passage(_) | From::Own(_))));
+        self.plan_btn.set_visible(matches!(from, Some(From::Open)));
         self.wheel.queue_draw();
+
+        // What is picked, said in full.
+        while let Some(child) = self.detail.first_child() {
+            self.detail.remove(&child);
+        }
+        let line = |text: &str, classes: &[&str]| {
+            let label = gtk::Label::new(Some(text));
+            for class in classes {
+                label.add_css_class(class);
+            }
+            label.set_wrap(true);
+            label.set_wrap_mode(pango::WrapMode::WordChar);
+            label.set_xalign(0.0);
+            label.set_max_width_chars(26);
+            label
+        };
+        let Some(row) = row else {
+            self.detail.append(&line(
+                "Pick a week for what is planned in it, how far along it is, and what can be done with it.",
+                &["oma-sub"],
+            ));
+            return;
+        };
+        let now = today();
+        let when = match row.day {
+            Some(day) => {
+                let (_, month, date) = day_of(day);
+                let away = match day - now {
+                    0 => "today".to_string(),
+                    1 => "tomorrow".to_string(),
+                    -1 => "yesterday".to_string(),
+                    n if n > 0 => format!("in {n} days"),
+                    n => format!("{} days ago", -n),
+                };
+                format!("{} {date} {} · {away}", WEEKDAYS[weekday(day)], MONTHS[month as usize - 1])
+            }
+            None => "No day yet".to_string(),
+        };
+        self.detail.append(&line(&when.to_uppercase(), &["oma-eyebrow"]));
+        if row.from == From::Open {
+            self.detail.append(&line("Nothing planned", &["oma-side-title"]));
+            self.detail.append(&line("An empty week is what planning is about.", &["oma-sub"]));
+            return;
+        }
+        self.detail.append(&line(if row.title.is_empty() { "Untitled" } else { &row.title }, &["title-3"]));
+        if !row.passage.is_empty() {
+            self.detail.append(&line(&row.passage, &["oma-side-title"]));
+        }
+        let standing = status(&row, now);
+        let (said, class) = said_status(standing);
+        let figures = match (row.words, row.goal) {
+            (Some(words), Some(goal)) if goal > 0 => format!("{words} / {goal} words"),
+            (Some(words), _) => format!("{words} words"),
+            (None, _) => "No page in the Library to count".to_string(),
+        };
+        self.detail.append(&line(&figures, &["oma-figures", "oma-sub"]));
+        if let (Some(words), Some(goal)) = (row.words, row.goal.filter(|goal| *goal > 0)) {
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("oma-meter");
+            bar.add_css_class(if words >= goal as usize { "green" } else { "amber" });
+            bar.set_fraction((words as f64 / goal as f64).min(1.0));
+            self.detail.append(&bar);
+        }
+        if !said.is_empty() && !matches!(standing, Some(Status::Writing(_) | Status::Words(_))) {
+            let pill = line(&said, &[]);
+            for part in class.split_whitespace() {
+                pill.add_css_class(part);
+            }
+            pill.set_halign(gtk::Align::Start);
+            self.detail.append(&pill);
+        }
+        for (name, value) in [
+            ("Kind", row.kind.as_str()),
+            ("Series", row.series.as_str()),
+            ("Place", row.place.as_str()),
+            ("Speaker", row.speaker.as_str()),
+            ("Readings", row.readings.as_str()),
+            ("Tags", row.tags.as_str()),
+        ] {
+            if value.is_empty() || (name == "Kind" && value == passage::SERMON) {
+                continue;
+            }
+            let head = line(&name.to_uppercase(), &["oma-eyebrow"]);
+            head.set_margin_top(8);
+            self.detail.append(&head);
+            self.detail.append(&line(value, &[]));
+        }
     }
 
     /// Enter, or a second click: change the sermon, or fill the open week.
@@ -976,7 +1535,14 @@ impl Inner {
             let from = self.angle(day_number(year, month + 1, 1));
             let to = if month == 11 { 1.5 * PI } else { self.angle(day_number(year, month + 2, 1)) };
             segment(cr, 0.962, 1.0, from, to);
-            ink(cr, if month % 2 == 0 { 0.26 } else { 0.11 });
+            // The month it is now is in the colour of what is in hand.
+            let (y, m, _) = day_of(today());
+            if y == year && m == month + 1 {
+                let (red, green, blue) = theme_colour(area, "oma_cyan", (0.27, 0.62, 0.67));
+                cr.set_source_rgb(red, green, blue);
+            } else {
+                ink(cr, if month % 2 == 0 { 0.26 } else { 0.11 });
+            }
             let _ = cr.fill();
             let name = match month {
                 0 => format!("{} {year}", MONTHS[0]).to_uppercase(),
@@ -988,20 +1554,14 @@ impl Inner {
 
         // Which lane each series runs in: the one with most sermons
         // outermost, and whatever is in no series innermost.
-        let mut series: Vec<(String, usize)> = Vec::new();
-        for row in rows.iter().filter(|row| row.week.is_some() && row.from != From::Open && !row.series.is_empty()) {
-            match series.iter_mut().find(|(name, _)| *name == row.series) {
-                Some((_, count)) => *count += 1,
-                None => series.push((row.series.clone(), 1)),
-            }
-        }
-        series.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let series = series_of(&rows);
+        let colours = series_colours(area);
         let lane_of = |name: &str| match series.iter().position(|(s, _)| s == name) {
             Some(at) => at.min(LANES - 2),
             None => series.len().min(LANES - 1),
         };
         let colour_of = |name: &str| match series.iter().position(|(s, _)| s == name) {
-            Some(at) => COLOURS[at % COLOURS.len()],
+            Some(at) => colours[at % colours.len()],
             None => (0.56, 0.57, 0.60),
         };
         // What each week holds, lane by lane.
@@ -1092,7 +1652,8 @@ impl Inner {
             let at = self.angle(now) + TAU / 730.0;
             cr.new_path();
             cr.arc(cx + r * 0.981 * at.cos(), cy + r * 0.981 * at.sin(), (r * 0.014).max(4.0), 0.0, TAU);
-            cr.set_source_rgb(0.93, 0.42, 0.10);
+            let (red, green, blue) = theme_colour(area, "oma_amber", (0.93, 0.42, 0.10));
+            cr.set_source_rgb(red, green, blue);
             let _ = cr.fill();
         }
 
@@ -1108,7 +1669,7 @@ impl Inner {
                     day_of(weeks[week] + 6).0
                 )];
                 if held[week].is_empty() {
-                    lines.push("<span alpha='55%'>Open</span>".to_string());
+                    lines.push("<span alpha='75%'>Nothing planned</span>".to_string());
                 }
                 for row in &held[week] {
                     let title = if row.title.is_empty() { "Untitled" } else { row.title.as_str() };
@@ -1116,6 +1677,14 @@ impl Inner {
                     let under = join(&[&row.passage, &row.series, &row.speaker], "  ·  ");
                     if !under.is_empty() {
                         lines.push(format!("<span alpha='75%'>{}</span>", escape(&under)));
+                    }
+                    // How far along it is, in words.
+                    let standing = match status(row, now) {
+                        Some(Status::Writing(percent)) => format!("{percent}% written"),
+                        other => said_status(other).0,
+                    };
+                    if !standing.is_empty() && standing != "—" {
+                        lines.push(format!("<span alpha='75%'>{}</span>", escape(&standing)));
                     }
                 }
                 lines.join("\n")

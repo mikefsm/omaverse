@@ -298,6 +298,21 @@ pub fn spell(language: Language, picks: &Picks) -> String {
     out
 }
 
+/// A parsing said in words: `verb aor act ind 3sg` as "Verb · Aorist ·
+/// Active · Indicative · 3rd · Singular". Nothing, where it is not a parsing
+/// this module could have written.
+pub fn in_words(language: Language, text: &str) -> Option<String> {
+    let picks = read(language, text)?;
+    let said: Vec<&str> = groups(language, &picks)
+        .into_iter()
+        .filter_map(|group| {
+            let say = picked(&picks, group.name)?;
+            group.choices.iter().find(|choice| choice.say == say).map(|choice| choice.label)
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join(" · "))
+}
+
 /// Read a parsing back into answers, if it is one this module could have
 /// written. Anything else -- a parsing typed freely, a code left as it came --
 /// is not understood, and is left alone.
@@ -531,6 +546,19 @@ mod tests {
             let picks = read(language, text).unwrap_or_else(|| panic!("{text} was not understood"));
             assert_eq!(spell(language, &picks), text);
         }
+    }
+
+    #[test]
+    fn a_parsing_is_said_in_words() {
+        let mut picks: Picks = Vec::new();
+        let asked = groups(Language::Greek, &picks);
+        let (name, first) = (asked[0].name, &asked[0].choices[0]);
+        choose(Language::Greek, &mut picks, name, first.say);
+        let code = spell(Language::Greek, &picks);
+        let said = in_words(Language::Greek, &code).expect("what was written here is read");
+        assert!(said.starts_with(first.label), "{said}");
+        assert_eq!(in_words(Language::Greek, "nothing this module wrote"), None);
+        assert_eq!(in_words(Language::Greek, ""), None);
     }
 
     #[test]

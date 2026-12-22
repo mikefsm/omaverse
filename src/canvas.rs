@@ -143,28 +143,31 @@ impl Canvas {
         palette.set_margin_start(8);
         palette.set_margin_end(8);
 
-        // The line types, each under its name, a row to each book they
-        // are drawn from. Rows wrap, so they never say how wide the window
-        // must be.
-        let kinds = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // The line types down the left, two abreast, each under its name
+        // and under the book it is drawn from.
+        let hint = gtk::Label::new(Some("Pick a line type, then click where it goes"));
+        let kinds = gtk::Box::new(gtk::Orientation::Vertical, 2);
         kinds.add_css_class("oma-kinds");
         let mut buttons = Vec::new();
         for source in crate::diagram::Source::all() {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            row.set_margin_start(8);
-            row.set_margin_end(8);
-            let title = gtk::Label::builder().label(source.title()).xalign(0.0).wrap(true).build();
-            title.add_css_class("oma-kinds-title");
-            title.set_size_request(78, -1);
-            title.set_valign(gtk::Align::Center);
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let title = gtk::Label::builder()
+                .label(source.title().to_uppercase())
+                .xalign(0.0)
+                .wrap(true)
+                .max_width_chars(16)
+                .build();
+            title.add_css_class("oma-eyebrow");
+            title.set_margin_top(8);
+            title.set_margin_start(4);
             row.append(&title);
             let flow = gtk::FlowBox::builder()
                 .selection_mode(gtk::SelectionMode::None)
-                .homogeneous(false)
-                .row_spacing(0)
-                .column_spacing(0)
-                .max_children_per_line(26)
-                .hexpand(true)
+                .homogeneous(true)
+                .row_spacing(2)
+                .column_spacing(2)
+                .min_children_per_line(2)
+                .max_children_per_line(2)
                 .build();
             for preset in Preset::all().into_iter().filter(|p| p.source() == source) {
                 let face = gtk::Box::new(gtk::Orientation::Vertical, 1);
@@ -174,7 +177,6 @@ impl Canvas {
                 face.append(&name);
                 let b = gtk::ToggleButton::new();
                 b.set_child(Some(&face));
-                b.add_css_class("flat");
                 b.add_css_class("oma-kind");
                 b.set_tooltip_text(Some(preset.hint()));
                 // A button in a row of them is not a thing to stop at on
@@ -194,14 +196,19 @@ impl Canvas {
             let others: Vec<gtk::ToggleButton> =
                 buttons.iter().map(|(_, b)| b.clone()).collect();
             let me = button.clone();
+            let hint = hint.clone();
             button.connect_toggled(move |b| {
                 if !b.is_active() {
                     if armed.get() == Some(preset) {
                         armed.set(None);
+                        hint.set_text("Pick a line type, then click where it goes");
                     }
                     return;
                 }
                 armed.set(Some(preset));
+                // The tool in hand is named, since it is chosen out of sight
+                // of where it is used.
+                hint.set_text(&format!("{}: click where it goes", preset.label()));
                 for other in &others {
                     if other != &me && other.is_active() {
                         other.set_active(false);
@@ -229,7 +236,7 @@ impl Canvas {
         ));
         palette.append(&tidy);
 
-        let delete = gtk::Button::from_icon_name("user-trash-symbolic");
+        let delete = gtk::Button::with_label("Delete");
         delete.set_tooltip_text(Some("Remove what is selected (Delete)"));
         palette.append(&delete);
 
@@ -249,9 +256,9 @@ impl Canvas {
         zoom_row.add_css_class("linked");
         zoom_row.add_css_class("oma-zoom");
         zoom_row.set_halign(gtk::Align::End);
-        zoom_row.set_valign(gtk::Align::End);
+        zoom_row.set_valign(gtk::Align::Start);
         zoom_row.set_margin_end(18);
-        zoom_row.set_margin_bottom(18);
+        zoom_row.set_margin_top(12);
         zoom_row.append(&zoom_out);
         zoom_row.append(&zoom_one);
         zoom_row.append(&zoom_in);
@@ -268,8 +275,7 @@ impl Canvas {
         resync.set_visible(false);
         palette.append(&resync);
 
-        let hint = gtk::Label::new(Some("Pick a line type, then click where it goes"));
-        hint.add_css_class("dim-label");
+        hint.add_css_class("oma-sub");
         hint.set_hexpand(true);
         hint.set_halign(gtk::Align::End);
         // Without this the hint's full text becomes a minimum width, and with
@@ -305,12 +311,28 @@ impl Canvas {
             .build();
         bank_scroll.add_css_class("oma-bank");
 
+        let kinds_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&kinds)
+            .build();
+        kinds_scroll.add_css_class("oma-side");
+        let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        middle.append(&kinds_scroll);
+        middle.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        over.set_hexpand(true);
+        middle.append(&over);
+        middle.set_vexpand(true);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&kinds);
         root.append(&palette_scroll);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        root.append(&over);
+        root.append(&middle);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let tray = gtk::Label::new(Some("WORDS"));
+        tray.add_css_class("oma-eyebrow");
+        tray.set_xalign(0.0);
+        tray.set_margin_top(6);
+        tray.set_margin_start(12);
+        root.append(&tray);
         // How far along the diagram is: the words placed, of the words there are.
         let progress = gtk::ProgressBar::new();
         progress.set_show_text(true);
@@ -512,6 +534,22 @@ impl Canvas {
             let fg = area.color();
             let sel = sel.borrow();
             let group = group.borrow();
+
+            // A grid of dots under everything, only where it is being drawn.
+            if let Ok((left, top, right, bottom)) = cr.clip_extents() {
+                const STEP: f64 = 32.0;
+                cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.16);
+                let mut y = (top / STEP).floor() * STEP;
+                while y <= bottom {
+                    let mut x = (left / STEP).floor() * STEP;
+                    while x <= right {
+                        cr.rectangle(x - 0.75, y - 0.75, 1.5, 1.5);
+                        x += STEP;
+                    }
+                    y += STEP;
+                }
+                let _ = cr.fill();
+            }
 
             for line in &d.lines {
                 let me = Sel::Line(line.id.clone());
@@ -1376,10 +1414,19 @@ impl Handle {
             1 => format!("{placed} of {all} words placed · 1 left"),
             left => format!("{placed} of {all} words placed · {left} left"),
         }));
-        for word in d.bank() {
+        for word in &d.words {
             let chip = gtk::Label::new(Some(&word.text));
             chip.add_css_class("oma-chip");
             chip.set_tooltip_text(word.about().as_deref());
+            // A word already on the canvas keeps its place in the tray,
+            // struck through, so the passage can still be read there.
+            if d.is_placed(&word.id) {
+                chip.set_markup(&format!("<s>{}</s>", gtk::glib::markup_escape_text(&word.text)));
+                chip.add_css_class("oma-placed");
+                chip.set_tooltip_text(Some("Already on the diagram"));
+                self.bankbox.append(&chip);
+                continue;
+            }
 
             let source = gtk::DragSource::new();
             source.set_actions(gdk::DragAction::COPY);

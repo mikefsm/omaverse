@@ -20,7 +20,7 @@ use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
+use libadwaita::prelude::{AdwDialogExt, AlertDialogExt, BreakpointBinExt};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -95,6 +95,15 @@ struct Inner {
     chapter_dd: gtk::DropDown,
     rarer_dd: gtk::DropDown,
     heading: gtk::Label,
+    eyebrow: gtk::Label,
+    /// The page's words by grade, at the foot.
+    counts: gtk::Label,
+    /// The ladder's swatches, which the page takes its colours from.
+    chips: Vec<gtk::Box>,
+    /// What the side says when no word is in hand.
+    nothing: gtk::Label,
+    /// Which of the sitting's passages this is, and of how many.
+    plan_place: Cell<Option<(usize, usize)>>,
     pages: gtk::Stack,
     missing: adw::StatusPage,
     view: gtk::TextView,
@@ -126,9 +135,10 @@ impl Reader {
         let on = gtk::Button::from_icon_name("go-next-symbolic");
         on.set_tooltip_text(Some("The chapter after"));
 
-        let verse = gtk::ToggleButton::with_label("Verse");
-        verse.set_tooltip_text(Some("One verse at a time"));
-        let whole = gtk::ToggleButton::with_label("Chapter");
+        let verse = gtk::ToggleButton::with_label("One verse");
+        verse.set_tooltip_text(Some("One verse at a time, with the verse before and after a click away"));
+        let whole = gtk::ToggleButton::with_label("Whole");
+        whole.set_tooltip_text(Some("The whole chapter or passage, in its paragraphs"));
         whole.set_group(Some(&verse));
         whole.set_active(true);
         let views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -147,15 +157,23 @@ impl Reader {
         larger.set_tooltip_text(Some("Larger text"));
 
         let to_plan = gtk::Button::with_label("‹ Plan");
+        to_plan.add_css_class("oma-ghost");
         to_plan.set_tooltip_text(Some("Back to today's reading"));
         to_plan.set_visible(false);
-        let read_it = gtk::Button::with_label("Reading done");
+        // The one filled button of the page, and it says what it will mark.
+        let read_it = gtk::Button::with_label("Mark read");
         read_it.set_tooltip_text(Some("Mark this passage as read and go back to the plan"));
-        read_it.add_css_class("suggested-action");
+        read_it.add_css_class("oma-primary");
         read_it.set_visible(false);
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        bar.add_css_class("toolbar");
-        bar.append(&to_plan);
+        for button in [&smaller, &larger, &back, &on] {
+            button.add_css_class("oma-narrow");
+        }
+        let sizes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sizes.add_css_class("linked");
+        sizes.append(&smaller);
+        sizes.append(&larger);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        bar.add_css_class("oma-bar");
         bar.append(&corpus_dd);
         bar.append(&book_dd);
         bar.append(&back);
@@ -164,27 +182,26 @@ impl Reader {
         let bar_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         bar_gap.set_hexpand(true);
         bar.append(&bar_gap);
-        bar.append(&read_it);
+        bar.append(&views);
+        bar.append(&rarer_dd);
+        bar.append(&sizes);
         let bar_scroll = gtk::ScrolledWindow::builder()
             .vscrollbar_policy(gtk::PolicyType::Never)
             .child(&bar)
             .build();
 
+        // What is showing, for the window's title; it is not itself shown.
         let heading = gtk::Label::new(None);
-        heading.add_css_class("oma-read-heading");
-        heading.set_halign(gtk::Align::Start);
-        heading.set_hexpand(true);
-        heading.set_ellipsize(pango::EllipsizeMode::End);
-        // How the page is set goes on the line with what it is.
-        let second = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        second.set_margin_start(28);
-        second.set_margin_end(12);
-        second.set_margin_top(8);
-        second.append(&heading);
-        second.append(&views);
-        second.append(&rarer_dd);
-        second.append(&smaller);
-        second.append(&larger);
+        // Above the text, when the passage is one the plan asked for.
+        let eyebrow = gtk::Label::new(None);
+        eyebrow.add_css_class("oma-eyebrow");
+        eyebrow.set_halign(gtk::Align::Start);
+        eyebrow.set_margin_start(28);
+        eyebrow.set_margin_top(14);
+        eyebrow.set_margin_end(28);
+        eyebrow.set_wrap(true);
+        eyebrow.set_xalign(0.0);
+        eyebrow.set_visible(false);
 
         // ---- the page ------------------------------------------------------
         let view = gtk::TextView::builder()
@@ -193,22 +210,24 @@ impl Reader {
             .wrap_mode(gtk::WrapMode::Word)
             .left_margin(28)
             .right_margin(28)
-            .top_margin(12)
+            .top_margin(14)
             .bottom_margin(40)
-            .pixels_below_lines(10)
-            .pixels_inside_wrap(10)
+            .pixels_below_lines(12)
+            .pixels_inside_wrap(12)
             .build();
         view.add_css_class("oma-read");
         let buffer = view.buffer();
         // Red for what is not known, through to nothing at all for what is
-        // read without thinking.
-        for (name, colour) in
-            [("g0", "#c01c28"), ("g1", "#c01c28"), ("g2", "#d9480f"), ("g3", "#a67c00"), ("g4", "#2a9d5c")]
-        {
-            buffer.create_tag(Some(name), &[("foreground", &colour)]);
+        // read without thinking. The colours are the theme's, and are given
+        // to these when the page is coloured.
+        for n in 0..5 {
+            buffer.create_tag(Some(&format!("g{n}")), &[]);
         }
-        buffer.create_tag(Some("number"), &[("scale", &0.55), ("rise", &(6 * pango::SCALE)), ("foreground", &"#888888")]);
-        buffer.create_tag(Some("chosen"), &[("background", &"rgba(120,150,255,0.28)")]);
+        buffer.create_tag(
+            Some("number"),
+            &[("scale", &0.5), ("rise", &(7 * pango::SCALE)), ("family", &"IBM Plex Mono")],
+        );
+        buffer.create_tag(Some("chosen"), &[]);
         let page = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
@@ -217,20 +236,15 @@ impl Reader {
 
         let missing = adw::StatusPage::builder().icon_name("folder-download-symbolic").build();
         let fetch = gtk::Button::with_label("Fetch the text");
-        fetch.add_css_class("suggested-action");
-        fetch.add_css_class("pill");
+        fetch.add_css_class("oma-primary");
         fetch.set_halign(gtk::Align::Center);
         missing.set_child(Some(&fetch));
-
-        let pages = gtk::Stack::new();
-        pages.add_named(&page, Some("page"));
-        pages.add_named(&missing, Some("missing"));
 
         let before = gtk::Button::with_label("← Verse before");
         let after = gtk::Button::with_label("Verse after →");
         let verse_label = gtk::Label::new(None);
         verse_label.set_hexpand(true);
-        verse_label.add_css_class("dim-label");
+        verse_label.add_css_class("oma-sub");
         let verse_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         verse_bar.set_margin_start(24);
         verse_bar.set_margin_end(24);
@@ -240,7 +254,14 @@ impl Reader {
         verse_bar.append(&after);
         verse_bar.set_visible(false);
 
-        // ---- the word in hand ---------------------------------------------
+        // The text in a column down the middle, no wider than reads well.
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.append(&eyebrow);
+        column.append(&page);
+        column.append(&verse_bar);
+        let clamp = adw::Clamp::builder().maximum_size(700).tightening_threshold(560).child(&column).hexpand(true).build();
+
+                // ---- the word in hand ---------------------------------------------
         let word = gtk::Label::new(None);
         word.add_css_class("oma-read-word");
         word.set_halign(gtk::Align::Start);
@@ -256,24 +277,45 @@ impl Reader {
         gloss.set_xalign(0.0);
         gloss.set_selectable(true);
 
-        let ladder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        ladder.add_css_class("linked");
+        // The dictionary form, the parsing said in words, and how often the
+        // word comes.
+        about.add_css_class("oma-sub");
+        word.set_wrap(true);
+        word.set_xalign(0.0);
+
+        // The grades as a ladder, each with its number, its colour and its
+        // name, and the word's own marked.
+        let ladder = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let mut grades = Vec::new();
+        let mut chips = Vec::new();
         for (n, name) in reading::GRADES.iter().enumerate() {
-            let button = gtk::ToggleButton::with_label(&format!("{n}  {name}"));
+            let number = gtk::Label::new(Some(&n.to_string()));
+            number.add_css_class("oma-rung-n");
+            let chip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            chip.add_css_class("oma-swab");
+            chip.add_css_class(&format!("g{n}"));
+            chip.set_valign(gtk::Align::Center);
+            let said = gtk::Label::new(Some(name));
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.append(&number);
+            row.append(&chip);
+            row.append(&said);
+            let button = gtk::ToggleButton::builder().child(&row).build();
+            button.add_css_class("flat");
+            button.add_css_class("oma-rung");
             button.set_focus_on_click(false);
-            button.set_tooltip_text(Some(&format!("Press {n}")));
+            button.set_tooltip_text(Some(&format!("Grade this word {n}, {name} (press {n})")));
+            button.update_property(&[gtk::accessible::Property::Label(&format!("{n}, {name}"))]);
             ladder.append(&button);
             grades.push(button);
+            chips.push(chip);
         }
-        let verse_grade = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let all_label = gtk::Label::new(Some("Whole verse:"));
-        all_label.add_css_class("dim-label");
-        verse_grade.append(&all_label);
+        let verse_grade = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         let mut verse_buttons = Vec::new();
         for n in 0..6u8 {
             let button = gtk::Button::with_label(&n.to_string());
             button.add_css_class("flat");
+            button.add_css_class("oma-narrow");
             button.set_focus_on_click(false);
             button.set_tooltip_text(Some(&format!(
                 "Grade every word of this verse {n}, {}",
@@ -282,36 +324,87 @@ impl Reader {
             verse_grade.append(&button);
             verse_buttons.push(button);
         }
-        let grading = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        grading.set_margin_top(6);
-        grading.append(&ladder);
-        grading.append(&verse_grade);
-        let hint = gtk::Label::new(Some("0–5 grades the word and moves on · Tab the next word · Esc lets go"));
-        hint.add_css_class("oma-step-ask");
-        hint.set_halign(gtk::Align::Start);
+        let small = |text: &str| {
+            let label = gtk::Label::new(Some(text));
+            label.add_css_class("oma-eyebrow");
+            label.set_halign(gtk::Align::Start);
+            label.set_margin_top(14);
+            label
+        };
+        let hint = gtk::Label::new(Some("0–5 grades the word and moves on. Tab is the next word, Esc lets go."));
+        hint.add_css_class("oma-sub");
+        hint.add_css_class("oma-small");
+        hint.set_wrap(true);
+        hint.set_xalign(0.0);
+        hint.set_margin_top(10);
 
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        panel.add_css_class("oma-read-panel");
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
         panel.append(&word);
-        panel.append(&about);
         panel.append(&gloss);
-        panel.append(&grading);
+        panel.append(&about);
+        panel.append(&small("HOW WELL YOU KNOW IT"));
+        panel.append(&ladder);
+        panel.append(&small("WHOLE VERSE"));
+        panel.append(&verse_grade);
         panel.append(&hint);
         panel.set_visible(false);
-        let panel_scroll = gtk::ScrolledWindow::builder()
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .child(&panel)
+        let nothing = gtk::Label::new(Some(
+            "Click a word for what it means, its dictionary form and its parsing, and to say how well you know it.",
+        ));
+        nothing.add_css_class("oma-sub");
+        nothing.set_wrap(true);
+        nothing.set_xalign(0.0);
+        let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        side.add_css_class("oma-side");
+        side.append(&nothing);
+        side.append(&panel);
+        let side_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .child(&side)
             .build();
+        side_scroll.set_size_request(290, -1);
 
+        let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        middle.set_vexpand(true);
+        middle.append(&clamp);
+        middle.append(&side_scroll);
+
+        let pages = gtk::Stack::new();
+        pages.add_named(&middle, Some("page"));
+        pages.add_named(&missing, Some("missing"));
+
+        // ---- the foot ------------------------------------------------------
+        let counts = gtk::Label::new(None);
+        counts.set_hexpand(true);
+        counts.set_halign(gtk::Align::Start);
+        counts.set_ellipsize(pango::EllipsizeMode::End);
+        let status = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        status.add_css_class("oma-status");
+        status.append(&to_plan);
+        status.append(&counts);
+        status.append(&read_it);
+
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&bar_scroll);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        body.append(&pages);
+        body.append(&status);
+        // In a narrow window the word goes under the text, as it used to be.
+        let bin = adw::BreakpointBin::builder().child(&body).vexpand(true).build();
+        bin.set_size_request(340, 300);
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            640.0,
+            adw::LengthUnit::Px,
+        ));
+        narrow.add_setter(&middle, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        narrow.add_setter(&side_scroll, "max-content-height", Some(&260.to_value()));
+        bin.add_breakpoint(narrow);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&bar_scroll);
-        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        root.append(&second);
-        root.append(&pages);
-        root.append(&verse_bar);
-        root.append(&panel_scroll);
+        root.append(&bin);
 
-        let inner = Rc::new(Inner {
+                let inner = Rc::new(Inner {
             library: RefCell::new(PathBuf::new()),
             known: RefCell::new(Knowledge::default()),
             place: RefCell::new(Place::default()),
@@ -328,6 +421,11 @@ impl Reader {
             chapter_dd: chapter_dd.clone(),
             rarer_dd: rarer_dd.clone(),
             heading,
+            eyebrow,
+            counts,
+            chips,
+            nothing,
+            plan_place: Cell::new(None),
             pages,
             missing,
             view: view.clone(),
@@ -453,7 +551,10 @@ impl Reader {
             // A word is chosen by clicking it.
             let me = inner.clone();
             let click = gtk::GestureClick::new();
-            click.connect_released(move |g, _, x, y| {
+            // Before the text has it, which would take the click for the
+            // start of a selection.
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.connect_pressed(move |g, _, x, y| {
                 let view = &me.view;
                 let (bx, by) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
                 let Some(iter) = view.iter_at_location(bx, by) else { return };
@@ -494,6 +595,16 @@ impl Reader {
                 glib::Propagation::Stop
             });
             view.add_controller(keys);
+        }
+
+        {
+            // Light or dark, the page is coloured again in the colours that
+            // go with it, once they have been worked out.
+            let me = inner.clone();
+            adw::StyleManager::default().connect_dark_notify(move |_| {
+                let me = me.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || me.colour());
+            });
         }
 
         Reader { root, inner }
@@ -539,6 +650,12 @@ impl Reader {
         self.inner.load();
     }
 
+    /// Say which of the sitting's passages the one showing is.
+    pub fn set_plan_place(&self, place: Option<(usize, usize)>) {
+        self.inner.plan_place.set(place);
+        self.inner.say_passage();
+    }
+
     /// Write out what is known, if it has changed.
     pub fn save(&self) {
         let library = self.inner.library.borrow().clone();
@@ -577,6 +694,27 @@ impl Reader {
 }
 
 impl Inner {
+    fn show_panel(&self, shown: bool) {
+        self.panel.set_visible(shown);
+        self.nothing.set_visible(!shown);
+    }
+
+    /// The line above the text and the button at the foot, when the passage
+    /// is one the plan asked for.
+    fn say_passage(&self) {
+        let passage: Option<String> = self.passage.borrow().clone();
+        self.to_plan.set_visible(passage.is_some());
+        self.read_it.set_visible(passage.is_some());
+        self.eyebrow.set_visible(passage.is_some());
+        let Some(passage) = passage else { return };
+        let said = passage.replace('-', "–");
+        self.read_it.set_label(&format!("Mark {said} read"));
+        self.eyebrow.set_text(&match self.plan_place.get() {
+            Some((at, of)) => format!("{} · PLAN PASSAGE {at} OF {of}", said.to_uppercase()),
+            None => format!("{} · FROM THE PLAN", said.to_uppercase()),
+        });
+    }
+
     fn corpus(&self) -> Corpus {
         Corpus::from_key(&self.place.borrow().corpus).unwrap_or(Corpus::GreekNt)
     }
@@ -670,7 +808,10 @@ impl Inner {
             )));
             self.pages.set_visible_child_name("missing");
             self.heading.set_text(corpus.label());
-            self.panel.set_visible(false);
+            self.eyebrow.set_visible(false);
+            self.read_it.set_visible(false);
+            self.counts.set_text("");
+            self.show_panel(false);
             self.verse_bar.set_visible(false);
             return;
         }
@@ -698,14 +839,13 @@ impl Inner {
         self.setting.set(false);
 
         let passage = self.passage.borrow().clone();
-        self.to_plan.set_visible(passage.is_some());
-        self.read_it.set_visible(passage.is_some());
+        self.say_passage();
         let reference = passage.clone().unwrap_or_else(|| {
             let last = chapters.get(chapter as usize - 1).copied().unwrap_or(200);
             format!("{book} {chapter}:1-{last}")
         });
         self.heading.set_text(&match &passage {
-            Some(passage) => format!("{passage}  ·  from the plan"),
+            Some(passage) => passage.clone(),
             None => format!("{book} {chapter}"),
         });
         let words = match corpus.read(&reference) {
@@ -795,7 +935,7 @@ impl Inner {
         }
         *self.shown.borrow_mut() = shown;
         self.selected.set(None);
-        self.panel.set_visible(false);
+        self.show_panel(false);
         self.colour();
     }
 
@@ -803,12 +943,41 @@ impl Inner {
     fn colour(&self) {
         let buffer = self.view.buffer();
         let (start, end) = buffer.bounds();
+        let table = buffer.tag_table();
         for n in 0..5 {
             buffer.remove_tag_by_name(&format!("g{n}"), &start, &end);
+            // The theme's colours, as the ladder's swatches wear them.
+            if let (Some(tag), Some(chip)) = (table.lookup(&format!("g{n}")), self.chips.get(n)) {
+                tag.set_foreground_rgba(Some(&chip.color()));
+            }
+        }
+        let cyan = self.eyebrow.color();
+        if let Some(tag) = table.lookup("number") {
+            tag.set_foreground_rgba(Some(&cyan));
+        }
+        if let Some(tag) = table.lookup("chosen") {
+            tag.set_background_rgba(Some(&gdk::RGBA::new(cyan.red(), cyan.green(), cyan.blue(), 0.28)));
         }
         let rarer_than = self.place.borrow().rarer_than;
         let known = self.known.borrow();
         let index = self.index.borrow();
+        let mut by_grade = [0usize; 6];
+        for word in self.shown.borrow().iter() {
+            by_grade[known.grade(&word.key).min(5) as usize] += 1;
+        }
+        let words: usize = by_grade.iter().sum();
+        self.counts.set_text(&if words == 0 {
+            String::new()
+        } else {
+            format!(
+                "{words} words · unknown or seen {} · recognized {} · effortful {} · recalled {} · confident {}",
+                by_grade[0] + by_grade[1],
+                by_grade[2],
+                by_grade[3],
+                by_grade[4],
+                by_grade[5]
+            )
+        });
         for word in self.shown.borrow().iter() {
             let grade = known.grade(&word.key);
             if grade >= 5 {
@@ -836,7 +1005,7 @@ impl Inner {
         self.selected.set(which);
         let shown = self.shown.borrow();
         let Some(word) = which.and_then(|at| shown.get(at)) else {
-            self.panel.set_visible(false);
+            self.show_panel(false);
             return;
         };
         let (from, to) = (buffer.iter_at_offset(word.from), buffer.iter_at_offset(word.to));
@@ -846,19 +1015,27 @@ impl Inner {
 
         let count = self.index.borrow().as_ref().and_then(|(_, i)| i.counts.get(&word.word.lemma)).copied();
         let often = match count {
-            Some(count) => format!("  ·  {count}× in the {}", self.corpus().label()),
+            Some(count) => format!("\n{count}× in the {}", self.corpus().label()),
             None => String::new(),
         };
         self.word.set_text(word.word.text.trim_end_matches('¶').trim_end());
+        // The parsing in words where it is one that can be read, and as it
+        // comes where it is not.
+        let language = self.corpus().language();
+        let parsing = crate::parsing::in_words(language, &word.word.parse)
+            .unwrap_or_else(|| word.word.parse.clone());
         // The dictionary form is set apart, so that Hebrew does not pull the
         // rest of the line round it.
-        self.about.set_text(&format!("\u{200e}\u{2068}{}\u{2069}{often}  ·  {}", word.word.lemma, word.word.parse));
+        self.about.set_text(&format!(
+            "\u{200e}Dictionary form \u{2068}{}\u{2069}\n{parsing}{often}",
+            word.word.lemma
+        ));
         self.gloss.set_text(&word.word.gloss);
         let grade = self.known.borrow().grade(&word.key);
         for (n, button) in self.grades.iter().enumerate() {
             button.set_active(n as u8 == grade);
         }
-        self.panel.set_visible(true);
+        self.show_panel(true);
         if looked {
             self.log("look", &word.key, grade);
         }

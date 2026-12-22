@@ -69,6 +69,15 @@ impl Palette {
         let selection = self.get("selection", raised);
         let muted = self.get("muted", raised);
         let red = self.get("red", "#e01b24");
+        // The home page's colours, by the names it knows them by. What is
+        // given where a theme has none is the look the page was drawn in.
+        let cyan = self.get("cyan", "#7dcfff");
+        let purple = self.get("purple", self.get("magenta", "#bb9af7"));
+        let amber = self.get("yellow", "#e0af68");
+        let green = self.get("green", "#9ece6a");
+        let blue = self.get("blue", accent);
+        let bright = self.get("bright_foreground", fg);
+        let orange = self.get("orange", "#ff9e64");
 
         format!(
             "\
@@ -101,6 +110,14 @@ impl Palette {
 @define-color borders {muted};
 @define-color theme_selected_bg_color {accent};
 @define-color theme_selected_fg_color {bg};
+@define-color oma_cyan {cyan};
+@define-color oma_purple {purple};
+@define-color oma_amber {amber};
+@define-color oma_green {green};
+@define-color oma_blue {blue};
+@define-color oma_bright {bright};
+@define-color oma_red {red};
+@define-color oma_orange {orange};
 
 /* Group headings are secondary, not faint: the palette's dim foreground can sit
    very close to the sidebar's own background, and dimming it further made them

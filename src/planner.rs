@@ -15,14 +15,14 @@ use gtk4 as gtk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use libadwaita::prelude::ActionRowExt;
+use libadwaita::prelude::BreakpointBinExt;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// How far along the plan is, as a line and as a fraction, and the next
 /// sitting's passages with whether each has been read.
-pub type Summary = (String, f64, Vec<(String, bool)>);
+pub type Sitting = (Corpus, usize, usize, Vec<(String, bool, bool)>);
 
 type OnOpen = RefCell<Option<Box<dyn Fn(Corpus, String)>>>;
 type OnFetch = RefCell<Option<Box<dyn Fn(Corpus)>>>;
@@ -71,13 +71,19 @@ struct Inner {
     // The sitting.
     title: gtk::Label,
     progress: gtk::ProgressBar,
-    progress_label: gtk::Label,
-    sitting: gtk::ListBox,
+    /// The four figures under the title, each a figure over what it counts.
+    stats: Vec<(gtk::Label, gtk::Label)>,
+    sitting: gtk::Box,
+    /// The days after this one, and what is read on each.
+    coming: gtk::Box,
+    carry_on: gtk::Button,
     note: gtk::Label,
     sitting_title: gtk::Label,
     undo: gtk::Button,
     now_per_day: gtk::SpinButton,
     now_week: gtk::DropDown,
+    /// The first passage of the sitting that is still to read.
+    next: RefCell<Option<(Corpus, String)>>,
     on_open: OnOpen,
     on_fetch: OnFetch,
 }
@@ -209,64 +215,183 @@ impl Planner {
 
         // ---- the sitting ---------------------------------------------------
         let title = gtk::Label::new(None);
-        title.add_css_class("title-1");
+        title.add_css_class("oma-home-title");
         title.set_halign(gtk::Align::Start);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // Four figures: how far, how much is left, when it ends, and how
+        // many days running it has been read.
+        let tiles = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        tiles.set_homogeneous(true);
+        let mut stats = Vec::new();
+        for _ in 0..4 {
+            let figure = gtk::Label::new(None);
+            figure.add_css_class("oma-stat");
+            figure.set_halign(gtk::Align::Start);
+            figure.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let counts = gtk::Label::new(None);
+            counts.add_css_class("oma-sub");
+            counts.add_css_class("oma-small");
+            counts.set_halign(gtk::Align::Start);
+            counts.set_xalign(0.0);
+            counts.set_wrap(true);
+            counts.set_lines(2);
+            counts.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            tile.add_css_class("oma-card");
+            tile.add_css_class("oma-stat-tile");
+            tile.append(&figure);
+            tile.append(&counts);
+            tiles.append(&tile);
+            stats.push((figure, counts));
+        }
         let progress = gtk::ProgressBar::new();
-        let progress_label = gtk::Label::new(None);
-        progress_label.set_halign(gtk::Align::Start);
-        progress_label.add_css_class("dim-label");
-        let sitting = gtk::ListBox::new();
-        sitting.set_selection_mode(gtk::SelectionMode::None);
-        sitting.add_css_class("boxed-list");
+        progress.add_css_class("oma-meter");
+        progress.add_css_class("cyan");
+
+        // The sitting, as one card: what to do next, and every passage of it.
+        let sitting_title = gtk::Label::new(Some("TODAY"));
+        sitting_title.add_css_class("oma-eyebrow");
+        sitting_title.set_halign(gtk::Align::Start);
+        sitting_title.set_hexpand(true);
+        let carry_on = gtk::Button::with_label("Continue reading");
+        carry_on.add_css_class("oma-primary");
+        carry_on.set_tooltip_text(Some("Open the first passage of this sitting that is not yet read"));
+        let card_head = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        card_head.append(&sitting_title);
+        card_head.append(&carry_on);
+        let sitting = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let note = gtk::Label::new(None);
         note.set_halign(gtk::Align::Start);
         note.set_wrap(true);
         note.set_xalign(0.0);
-        note.add_css_class("dim-label");
+        note.add_css_class("oma-sub");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        card.add_css_class("oma-card");
+        card.append(&card_head);
+        card.append(&sitting);
+        card.append(&note);
         let undo = gtk::Button::with_label("Take back the last day's reading");
-        let done = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        done.set_margin_top(6);
-        done.append(&undo);
+        undo.add_css_class("oma-ghost");
+        undo.set_halign(gtk::Align::Start);
+
+        let coming = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        coming.set_homogeneous(true);
 
         let now_per_day = gtk::SpinButton::with_range(1.0, 12.0, 1.0);
         let now_week = gtk::DropDown::from_strings(&weeks);
         let move_to = gtk::Entry::new();
-        move_to.set_width_chars(22);
         move_to.set_placeholder_text(Some("a passage, as Mark 4:1"));
         move_to.set_tooltip_text(Some("Move your place to the reading this passage is in, and press Enter"));
         let edit = gtk::Button::with_label("Edit the schedule…");
-        let anew = gtk::Button::with_label("Make a new plan…");
-        let changes = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        changes.set_margin_top(6);
-        changes.append(&edit);
-        changes.append(&anew);
+        edit.add_css_class("oma-plain");
+        let anew = gtk::Button::with_label("New plan…");
+        anew.add_css_class("oma-plain");
 
-        let now = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let small = |text: &str| {
+            let label = gtk::Label::new(Some(text));
+            label.add_css_class("oma-eyebrow");
+            label.set_halign(gtk::Align::Start);
+            label
+        };
+        let said = |text: &str| {
+            let label = gtk::Label::new(Some(text));
+            label.add_css_class("oma-sub");
+            label.add_css_class("oma-small");
+            label.set_wrap(true);
+            label.set_xalign(0.0);
+            label
+        };
+        // A name that gives way before what it names does.
+        let tight = |label: &str, widget: &gtk::Widget| {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let name = gtk::Label::new(Some(label));
+            name.set_halign(gtk::Align::Start);
+            name.set_hexpand(true);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            name.set_tooltip_text(Some(label));
+            line.append(&name);
+            line.append(widget);
+            line
+        };
+        let a_card = |parts: &[&gtk::Widget]| {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            card.add_css_class("oma-card");
+            for part in parts {
+                card.append(*part);
+            }
+            card
+        };
+        let pace = a_card(&[
+            small("PACE").upcast_ref(),
+            tight("New passages a day", now_per_day.upcast_ref()).upcast_ref(),
+            tight("How often", now_week.upcast_ref()).upcast_ref(),
+        ]);
+        let place = a_card(&[
+            small("MOVE MY PLACE").upcast_ref(),
+            move_to.upcast_ref(),
+            said("Type a passage and press Enter: your place moves to the reading it is in.").upcast_ref(),
+        ]);
+        let the_plan = a_card(&[
+            small("THE PLAN").upcast_ref(),
+            edit.upcast_ref(),
+            anew.upcast_ref(),
+            said("A new plan sets the old one aside in the Library and does not throw it away. What you know of each word is kept either way.").upcast_ref(),
+        ]);
+        let right = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        right.set_width_request(270);
+        right.set_valign(gtk::Align::Start);
+        right.append(&pace);
+        right.append(&place);
+        right.append(&the_plan);
+
+        let left = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        left.set_hexpand(true);
+        left.append(&tiles);
+        left.append(&progress);
+        left.append(&card);
+        left.append(&undo);
+        left.append(&small("COMING DAYS"));
+        left.append(&coming);
+
+        let halves = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        halves.append(&left);
+        halves.append(&right);
+        let now = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        now.add_css_class("oma-home");
+        now.set_margin_top(22);
+        now.set_margin_bottom(28);
+        now.set_margin_start(22);
+        now.set_margin_end(22);
         now.append(&title);
-        now.append(&progress);
-        now.append(&progress_label);
-        let sitting_title = heading("Today");
-        now.append(&sitting_title);
-        now.append(&sitting);
-        now.append(&note);
-        now.append(&done);
-        now.append(&heading("Pace"));
-        now.append(&row("New passages a day", now_per_day.upcast_ref()));
-        now.append(&row("How often", now_week.upcast_ref()));
-        now.append(&heading("The plan"));
-        now.append(&row("Move my place to", move_to.upcast_ref()));
-        now.append(&changes);
-        let clamp = adw::Clamp::builder().maximum_size(640).child(&now).build();
-        clamp.set_margin_top(18);
-        clamp.set_margin_bottom(24);
-        clamp.set_margin_start(18);
-        clamp.set_margin_end(18);
+        now.append(&halves);
+        let clamp = adw::Clamp::builder().maximum_size(1100).child(&now).build();
         let now_scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build();
+
+        // In a narrow window the settings go under the sitting, and the
+        // figures two to a row would not fit, so they go one above another.
+        let now_bin = adw::BreakpointBin::builder().child(&now_scroll).build();
+        now_bin.set_size_request(340, 300);
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            820.0,
+            adw::LengthUnit::Px,
+        ));
+        narrow.add_setter(&halves, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        now_bin.add_breakpoint(narrow);
+        let narrower = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            560.0,
+            adw::LengthUnit::Px,
+        ));
+        narrower.add_setter(&halves, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        narrower.add_setter(&tiles, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        narrower.add_setter(&coming, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        now_bin.add_breakpoint(narrower);
 
         let pages = gtk::Stack::new();
         pages.add_named(&build, Some("build"));
         pages.add_named(&missing, Some("missing"));
-        pages.add_named(&now_scroll, Some("now"));
+        pages.add_named(&now_bin, Some("now"));
 
         let inner = Rc::new(Inner {
             library: RefCell::new(PathBuf::new()),
@@ -292,18 +417,30 @@ impl Planner {
             missing,
             title,
             progress,
-            progress_label,
+            stats,
             sitting,
+            coming,
+            carry_on: carry_on.clone(),
             note,
             sitting_title: sitting_title.clone(),
             undo: undo.clone(),
             now_per_day: now_per_day.clone(),
             now_week: now_week.clone(),
+            next: RefCell::new(None),
             on_open: RefCell::new(None),
             on_fetch: RefCell::new(None),
         });
 
         // ---- wiring --------------------------------------------------------
+        {
+            let me = inner.clone();
+            carry_on.connect_clicked(move |_| {
+                let next = me.next.borrow().clone();
+                if let (Some((corpus, reading)), Some(f)) = (next, me.on_open.borrow().as_ref()) {
+                    f(corpus, reading);
+                }
+            });
+        }
         {
             let me = inner.clone();
             corpus_dd.connect_selected_notify(move |_| {
@@ -486,20 +623,28 @@ impl Planner {
         self.inner.keep();
     }
 
-    /// What the plan has to say for itself in a line or two, for the home
-    /// page: how far along it is, and what the next sitting holds.
-    pub fn summary(&self) -> Option<Summary> {
+    /// Where the plan stands, for the home page: which text, how many of
+    /// its passages have been read and how many there are, and the next
+    /// sitting, each passage with whether it has been read and whether it
+    /// is one read again from the sitting before.
+    pub fn sitting(&self) -> Option<Sitting> {
         let plan = self.inner.plan.borrow();
         let plan = plan.as_ref()?;
         let corpus = Corpus::from_key(&plan.corpus).unwrap_or(Corpus::GreekNt);
-        let (at, of) = (plan.place.min(plan.readings.len()), plan.readings.len());
         let today = plan.today();
-        let next = today.review.iter().chain(&today.new).map(|r| (r.clone(), plan.done.contains(r))).collect();
-        Some((
-            format!("{}  ·  {at} of {of} passages read", corpus.label()),
-            if of == 0 { 0.0 } else { at as f64 / of as f64 },
-            next,
-        ))
+        let next = today
+            .review
+            .iter()
+            .map(|r| (r, true))
+            .chain(today.new.iter().map(|r| (r, false)))
+            .map(|(r, again)| (r.clone(), plan.done.contains(r), again))
+            .collect();
+        Some((corpus, plan.place.min(plan.readings.len()), plan.readings.len(), next))
+    }
+
+    /// The dates on which a sitting was finished.
+    pub fn finished_days(&self) -> Vec<String> {
+        self.inner.plan.borrow().as_ref().map(|p| p.finished_days()).unwrap_or_default()
     }
 
     /// What has been read and when, for the home page: the verses of each
@@ -552,50 +697,159 @@ impl Inner {
         let corpus = Corpus::from_key(&plan.corpus).unwrap_or(Corpus::GreekNt);
         self.title.set_text(&format!("Reading the {}", corpus.label()));
         let (at, of) = (plan.place.min(plan.readings.len()), plan.readings.len());
-        self.progress.set_fraction(if of == 0 { 0.0 } else { at as f64 / of as f64 });
-        let left = match plan.weeks_left() {
-            _ if plan.finished() => "all of it read".to_string(),
-            Some(weeks) if weeks > 104 => format!("about {:.1} years left at this pace", weeks as f64 / 52.0),
-            Some(weeks) => format!("about {weeks} weeks left at this pace"),
-            None => "at your own pace".to_string(),
+        let fraction = if of == 0 { 0.0 } else { at as f64 / of as f64 };
+        self.progress.set_fraction(fraction);
+        // When it ends, at this pace: a month and a year, and how long that is.
+        let (ends, long) = match plan.weeks_left() {
+            _ if plan.finished() => ("Read".to_string(), "all of it".to_string()),
+            Some(weeks) => {
+                let when = glib::DateTime::now_local()
+                    .ok()
+                    .and_then(|now| now.add_weeks(weeks as i32).ok())
+                    .and_then(|then| then.format("%b %Y").ok())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let long = if weeks > 104 {
+                    format!("finishes in about {:.1} years", weeks as f64 / 52.0)
+                } else {
+                    format!("finishes in about {weeks} weeks")
+                };
+                (when, long)
+            }
+            None => ("—".to_string(), "at your own pace".to_string()),
         };
-        self.progress_label.set_text(&format!("{at} of {of} passages read  ·  {left}"));
+        let running = plan.streak(&today());
+        let figures = [
+            (format!("{:.0}%", fraction * 100.0), format!("{at} of {of} passages read")),
+            ((of - at).to_string(), "passages left".to_string()),
+            (ends, long),
+            (running.to_string(), if running == 1 { "day running".to_string() } else { "days running".to_string() }),
+        ];
+        for ((figure, counts), (number, what)) in self.stats.iter().zip(figures) {
+            figure.set_text(&number);
+            counts.set_text(&what);
+            counts.set_tooltip_text(Some(&what));
+        }
 
         self.setting.set(true);
         self.now_per_day.set_value(plan.per_day as f64);
         self.now_week.set_selected(WEEKS.iter().position(|(n, _)| *n == plan.days_per_week).unwrap_or(0) as u32);
         self.setting.set(false);
 
-        while let Some(row) = self.sitting.row_at_index(0) {
+        while let Some(row) = self.sitting.first_child() {
             self.sitting.remove(&row);
         }
         let sitting = plan.today();
         // With today's reading done, what is listed is tomorrow's.
         let ahead = plan.read_on(&today()) && !plan.finished();
-        self.sitting_title.set_text(if ahead { "Tomorrow" } else { "Today" });
+        self.sitting_title.set_text(if ahead { "TOMORROW'S SITTING" } else { "TODAY'S SITTING" });
         let again = sitting.review.iter().map(|r| (r, true));
-        for (reading, review) in again.chain(sitting.new.iter().map(|r| (r, false))) {
-            let row = adw::ActionRow::builder().title(reading.as_str()).activatable(true).build();
-            row.set_subtitle(match (review, ahead) {
-                (true, false) => "Yesterday's passage — read it again",
-                (false, false) => "Today's passage",
-                (true, true) => "Today's passage — to be read again tomorrow",
-                (false, true) => "Tomorrow's passage",
-            });
-            if plan.done.contains(reading) {
-                row.add_prefix(&gtk::Image::from_icon_name("object-select-symbolic"));
+        let all: Vec<(&String, bool)> = again.chain(sitting.new.iter().map(|r| (r, false))).collect();
+        let next = all.iter().find(|(reading, _)| !plan.done.contains(*reading)).map(|(reading, _)| (*reading).clone());
+        let mut last_group = None;
+        for (reading, review) in &all {
+            if last_group != Some(*review) {
+                last_group = Some(*review);
+                let group = gtk::Label::new(Some(match (review, ahead) {
+                    (true, false) => "Again · from yesterday",
+                    (false, false) => "New today",
+                    (true, true) => "Again · from today",
+                    (false, true) => "New tomorrow",
+                }));
+                group.add_css_class("oma-sub");
+                group.add_css_class("oma-small");
+                group.set_halign(gtk::Align::Start);
+                group.set_margin_top(4);
+                self.sitting.append(&group);
             }
-            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            let read = plan.done.contains(*reading);
+            let up_next = next.as_ref() == Some(*reading);
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let tick = gtk::Image::from_icon_name(if read { "object-select-symbolic" } else { "media-record-symbolic" });
+            tick.set_opacity(if read || up_next { 1.0 } else { 0.35 });
+            line.append(&tick);
+            let name = gtk::Label::new(Some(&reading.replace('-', "–")));
+            name.add_css_class("oma-li-title");
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            name.set_halign(gtk::Align::Start);
+            line.append(&name);
+            let verses = reading::verses_in(reading);
+            let count = gtk::Label::new(Some(&match verses {
+                0 => String::new(),
+                1 => "1 verse".to_string(),
+                n => format!("{n} verses"),
+            }));
+            count.add_css_class("oma-sub");
+            count.add_css_class("oma-figures");
+            count.set_hexpand(true);
+            count.set_halign(gtk::Align::Start);
+            line.append(&count);
+            let (state, colour) = match (read, up_next) {
+                (true, _) => ("✓ Read", "green"),
+                (false, true) => ("Up next", "cyan"),
+                (false, false) => ("To read", "quiet"),
+            };
+            let pill = gtk::Label::new(Some(state));
+            pill.add_css_class("oma-pill");
+            pill.add_css_class(colour);
+            pill.set_valign(gtk::Align::Center);
+            line.append(&pill);
+            line.append(&gtk::Image::from_icon_name("go-next-symbolic"));
+            let row = gtk::Button::builder().child(&line).build();
+            row.add_css_class("flat");
+            row.add_css_class("oma-row");
+            row.set_tooltip_text(Some(&format!("{reading} — {state}. Click to read it")));
             let me = self.clone();
-            let (reading, corpus) = (reading.clone(), corpus);
-            row.connect_activated(move |_| {
+            let (reading, corpus) = ((*reading).clone(), corpus);
+            row.connect_clicked(move |_| {
                 if let Some(f) = me.on_open.borrow().as_ref() {
                     f(corpus, reading.clone());
                 }
             });
             self.sitting.append(&row);
         }
-        self.sitting.set_visible(!sitting.review.is_empty() || !sitting.new.is_empty());
+        self.sitting.set_visible(!all.is_empty());
+        self.carry_on.set_visible(next.is_some());
+        self.carry_on.set_label(if all.iter().any(|(r, _)| plan.done.contains(*r)) {
+            "Continue reading"
+        } else {
+            "Begin reading"
+        });
+        *self.next.borrow_mut() = next.map(|reading| (corpus, reading));
+
+        // The days after this one: a day's new passages each.
+        while let Some(child) = self.coming.first_child() {
+            self.coming.remove(&child);
+        }
+        let per_day = plan.per_day.max(1) as usize;
+        let from = plan.place + sitting.new.len();
+        for day in 0..4 {
+            let start = from + day * per_day;
+            let Some(first) = plan.readings.get(start) else { break };
+            let last = plan.readings.get((start + per_day - 1).min(plan.readings.len() - 1)).unwrap_or(first);
+            let when = gtk::Label::new(Some(&match day {
+                0 => "The day after".to_string(),
+                n => format!("{} days after", n + 1),
+            }));
+            when.add_css_class("oma-sub");
+            when.add_css_class("oma-small");
+            when.set_halign(gtk::Align::Start);
+            let what = gtk::Label::new(Some(&if per_day > 1 && first != last {
+                format!("{} … {}", first.replace('-', "–"), last.replace('-', "–"))
+            } else {
+                first.replace('-', "–")
+            }));
+            what.add_css_class("oma-li-title");
+            what.set_halign(gtk::Align::Start);
+            what.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            what.set_tooltip_text(Some(&what.text()));
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            tile.add_css_class("oma-card");
+            tile.add_css_class("oma-stat-tile");
+            tile.append(&when);
+            tile.append(&what);
+            self.coming.append(&tile);
+        }
         self.undo.set_sensitive(!plan.sittings.is_empty());
         self.note.set_text(&match (plan.finished(), plan.read_on(&today())) {
             (true, _) => "Every passage of the plan has been read. What is listed is the last of the reviewing.".to_string(),

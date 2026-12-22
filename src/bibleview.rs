@@ -163,11 +163,19 @@ struct Inner {
     scroll: gtk::ScrolledWindow,
     pane: gtk::Box,
     pane_scroll: gtk::ScrolledWindow,
-    by_line: gtk::ToggleButton,
-    numbers: gtk::ToggleButton,
-    cross_btn: gtk::ToggleButton,
-    pane_btn: gtk::ToggleButton,
+    by_line: gtk::CheckButton,
+    numbers: gtk::CheckButton,
+    cross_btn: gtk::CheckButton,
+    pane_btn: gtk::CheckButton,
     done: gtk::Button,
+    /// The pane and the tabs over it.
+    side: gtk::Box,
+    /// Which of the pane's three it is showing: where else to look, the
+    /// notes, or the original.
+    tab: Cell<u8>,
+    tabs: Vec<gtk::ToggleButton>,
+    /// The counts at the foot.
+    counts: gtk::Label,
     size_css: gtk::CssProvider,
     on_fetch: OnFetch,
     on_moved: RefCell<Option<Box<dyn Fn()>>>,
@@ -214,18 +222,25 @@ impl BibleView {
         before.set_tooltip_text(Some("The chapter before"));
         let after = gtk::Button::from_icon_name("go-next-symbolic");
         after.set_tooltip_text(Some("The chapter after"));
-        let go_to = gtk::Entry::builder().placeholder_text("Go to…  John 3:16").width_chars(16).build();
-        go_to.set_tooltip_text(Some("Type a book, chapter and verse, and press Enter (Ctrl+L)"));
-        let back = gtk::Button::with_label("‹ Back");
+        let go_to = // As narrow as six letters when there is no room, so that the bar
+        // never asks for more width than the window opens at.
+        gtk::Entry::builder().placeholder_text("Go to…  John 3:16").width_chars(6).max_width_chars(16).build();
+        go_to.set_tooltip_text(Some("Go to: type a book, chapter and verse, and press Enter (Ctrl+L)"));
+        let back = gtk::Button::from_icon_name("edit-undo-symbolic");
         back.set_tooltip_text(Some("Back to where the reference was followed from"));
         back.set_visible(false);
-        let done = gtk::Button::with_label("Reading done");
-        done.set_tooltip_text(Some("Mark this reading as read"));
-        done.add_css_class("suggested-action");
+        // At the foot, and it says what it will mark.
+        let done = gtk::Button::with_label("Mark read");
+        done.set_tooltip_text(Some("Reading done: mark this reading as read and go on to the next"));
+        done.add_css_class("oma-secondary");
+        done.add_css_class("purple");
         done.set_visible(false);
+        for button in [&before, &after] {
+            button.add_css_class("oma-narrow");
+        }
 
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        bar.add_css_class("toolbar");
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        bar.add_css_class("oma-bar");
         bar.append(&back);
         bar.append(&version_dd);
         bar.append(&book_dd);
@@ -233,7 +248,7 @@ impl BibleView {
         bar.append(&chapter_dd);
         bar.append(&after);
         bar.append(&go_to);
-        let search = gtk::SearchEntry::builder().placeholder_text("Search the Bible").width_chars(18).build();
+        let search = gtk::SearchEntry::builder().placeholder_text("Search").width_chars(4).max_width_chars(18).build();
         search.set_tooltip_text(Some(
             "Find every verse with these words (Ctrl+F). \"In quotes\" for words together; love* for loved, loveth…",
         ));
@@ -241,10 +256,9 @@ impl BibleView {
         let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         gap.set_hexpand(true);
         bar.append(&gap);
-        bar.append(&done);
-        let plan_btn = gtk::Button::with_label("Plan…");
+        let plan_btn = gtk::Button::with_label("Reading plan…");
         plan_btn.set_tooltip_text(Some("Start a reading plan, or change the one you are on"));
-        bar.append(&plan_btn);
+        plan_btn.add_css_class("flat");
         let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         strip.set_margin_start(12);
         strip.set_margin_end(12);
@@ -255,13 +269,17 @@ impl BibleView {
         let bar_scroll =
             gtk::ScrolledWindow::builder().vscrollbar_policy(gtk::PolicyType::Never).child(&bar).build();
 
+        // What is showing, for the window's title; it is not itself shown.
         let heading = gtk::Label::new(None);
-        heading.add_css_class("oma-read-heading");
-        heading.set_halign(gtk::Align::Start);
-        heading.set_hexpand(true);
-        heading.set_ellipsize(pango::EllipsizeMode::End);
 
-        let swatches = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let swatches = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        swatches.add_css_class("oma-group-box");
+        let highlight = gtk::Label::new(Some("Highlight"));
+        highlight.add_css_class("oma-small");
+        highlight.add_css_class("oma-sub");
+        highlight.set_margin_start(8);
+        highlight.set_margin_end(4);
+        swatches.append(&highlight);
         let mut colour_buttons = Vec::new();
         for (key, name, _) in COLOURS {
             let button = gtk::Button::new();
@@ -274,48 +292,72 @@ impl BibleView {
             button.set_tooltip_text(Some(&format!(
                 "{name}: colour the words selected, or the verse in hand"
             )));
+            button.update_property(&[gtk::accessible::Property::Label(&format!("Highlight {name}"))]);
             swatches.append(&button);
             colour_buttons.push((button, key));
         }
         let erase = gtk::Button::from_icon_name("edit-clear-symbolic");
         erase.add_css_class("flat");
-        erase.set_tooltip_text(Some("Take the colour off the words selected, or the verse in hand"));
+        erase.add_css_class("oma-swatch-button");
+        erase.set_tooltip_text(Some("Clear: take the colour off the words selected, or the verse in hand"));
+        erase.update_property(&[gtk::accessible::Property::Label("Clear the highlight")]);
         swatches.append(&erase);
         let note_btn = gtk::Button::from_icon_name("document-edit-symbolic");
         note_btn.add_css_class("flat");
+        note_btn.add_css_class("oma-swatch-button");
         note_btn.set_tooltip_text(Some("Write a note on the words selected, or on the verse in hand"));
         swatches.append(&note_btn);
 
-        let by_line = gtk::ToggleButton::with_label("Verse a line");
+        let by_line = gtk::CheckButton::with_label("Verse a line");
         by_line.set_tooltip_text(Some("Begin each verse on a line of its own, in place of paragraphs"));
-        let numbers = gtk::ToggleButton::with_label("Numbers");
+        let numbers = gtk::CheckButton::with_label("Numbers");
         numbers.set_tooltip_text(Some("Show verse numbers and the marks of the translators' notes"));
-        let cross_btn = gtk::ToggleButton::with_label("References");
+        let cross_btn = gtk::CheckButton::with_label("References");
         cross_btn.set_tooltip_text(Some("Show cross references for the verse in hand"));
-        let pane_btn = gtk::ToggleButton::with_label("Study");
+        let pane_btn = gtk::CheckButton::with_label("Study");
         pane_btn.set_tooltip_text(Some("The pane beside the text: notes, references and the original"));
         let smaller = gtk::Button::with_label("A−");
         smaller.set_tooltip_text(Some("Smaller text"));
         let larger = gtk::Button::with_label("A+");
         larger.set_tooltip_text(Some("Larger text"));
+        // Two letters do not need a button as wide as a word's.
+        smaller.add_css_class("oma-narrow");
+        larger.add_css_class("oma-narrow");
+        let sizes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sizes.add_css_class("linked");
+        sizes.append(&smaller);
+        sizes.append(&larger);
 
-        let second = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        second.set_margin_start(28);
-        second.set_margin_end(12);
-        second.set_margin_top(4);
-        second.set_margin_bottom(4);
-        let second_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        second_gap.set_hexpand(true);
-        second.append(&second_gap);
-        second.append(&swatches);
-        second.append(&by_line);
-        second.append(&numbers);
-        second.append(&cross_btn);
-        second.append(&pane_btn);
-        second.append(&smaller);
-        second.append(&larger);
-        let second_scroll =
-            gtk::ScrolledWindow::builder().vscrollbar_policy(gtk::PolicyType::Never).child(&second).build();
+        // How the page is set, behind one button.
+        let view_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        view_box.set_margin_top(8);
+        view_box.set_margin_bottom(8);
+        view_box.set_margin_start(10);
+        view_box.set_margin_end(10);
+        view_box.append(&by_line);
+        view_box.append(&numbers);
+        view_box.append(&cross_btn);
+        view_box.append(&pane_btn);
+        let size_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let size_label = gtk::Label::new(Some("Text size"));
+        size_label.set_hexpand(true);
+        size_label.set_halign(gtk::Align::Start);
+        size_row.append(&size_label);
+        size_row.append(&sizes);
+        view_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        view_box.append(&size_row);
+        view_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        view_box.append(&plan_btn);
+        let view_pop = gtk::Popover::builder().child(&view_box).build();
+        let view_btn = gtk::MenuButton::builder().label("View").popover(&view_pop).build();
+        view_btn.set_tooltip_text(Some("How the page is set, the pane beside it, and the reading plan"));
+        {
+            // The plan's window opens over the page, not over this.
+            let pop = view_pop.clone();
+            plan_btn.connect_clicked(move |_| pop.popdown());
+        }
+        bar.append(&swatches);
+        bar.append(&view_btn);
 
         // ---- the page ------------------------------------------------------
         let view = gtk::TextView::builder()
@@ -347,7 +389,11 @@ impl BibleView {
                 ("pixels-above-lines", &16),
             ],
         );
-        buffer.create_tag(Some("heading"), &[("weight", &700), ("pixels-above-lines", &18), ("pixels-below-lines", &4)]);
+        // A translator's heading is not the text, and is quieter than it.
+        buffer.create_tag(
+            Some("heading"),
+            &[("weight", &600), ("scale", &0.86), ("pixels-above-lines", &18), ("pixels-below-lines", &4)],
+        );
         buffer.create_tag(
             Some("subheading"),
             &[("weight", &700), ("style", &pango::Style::Italic), ("scale", &0.92), ("pixels-above-lines", &12)],
@@ -367,11 +413,16 @@ impl BibleView {
         buffer.create_tag(Some("centre"), &[("justification", &gtk::Justification::Center)]);
         buffer.create_tag(Some("gap"), &[("scale", &0.45)]);
         buffer.create_tag(Some("line"), &[("left-margin", &(28 + 30)), ("indent", &-30), ("pixels-above-lines", &3)]);
-        buffer.create_tag(Some("number"), &[("scale", &0.62), ("rise", &(5 * pango::SCALE)), ("foreground", &"#8a8a8a")]);
+        // Small and in the colour of the English, which is given it when the
+        // page is tinted.
+        buffer.create_tag(
+            Some("number"),
+            &[("scale", &0.55), ("rise", &(6 * pango::SCALE)), ("family", &"IBM Plex Mono")],
+        );
         buffer.create_tag(Some("mark"), &[("scale", &0.7), ("rise", &(4 * pango::SCALE)), ("foreground", &"#8a8a8a")]);
-        buffer.create_tag(Some("mine"), &[("scale", &0.7), ("rise", &(4 * pango::SCALE)), ("foreground", &"#3584e4")]);
+        buffer.create_tag(Some("mine"), &[("scale", &0.7), ("rise", &(4 * pango::SCALE))]);
         buffer.create_tag(Some("italic"), &[("style", &pango::Style::Italic)]);
-        buffer.create_tag(Some("jesus"), &[("foreground", &"#b5403a")]);
+        buffer.create_tag(Some("jesus"), &[]);
         buffer.create_tag(Some("lord"), &[("variant", &pango::Variant::SmallCaps)]);
         buffer.create_tag(Some("credit"), &[("scale", &0.72), ("foreground", &"#8a8a8a"), ("pixels-above-lines", &30)]);
         for (key, _, colour) in COLOURS {
@@ -404,16 +455,42 @@ impl BibleView {
             .propagate_natural_width(false)
             .child(&pane)
             .build();
-        pane_scroll.add_css_class("oma-bible-pane");
+        pane_scroll.set_vexpand(true);
+        // The pane's three, one at a time.
+        let tab_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tab_row.add_css_class("linked");
+        tab_row.set_margin_top(10);
+        tab_row.set_margin_start(14);
+        tab_row.set_margin_end(14);
+        tab_row.set_homogeneous(true);
+        let mut tabs: Vec<gtk::ToggleButton> = Vec::new();
+        for (name, tip) in [
+            ("References", "Where else to look for the verse in hand"),
+            ("Notes", "Your notes on the verse in hand, and the translators'"),
+            ("Original", "The verse's words in Hebrew or Greek"),
+        ] {
+            let tab = gtk::ToggleButton::with_label(name);
+            tab.set_tooltip_text(Some(tip));
+            tab.add_css_class("oma-tab");
+            if let Some(first) = tabs.first() {
+                tab.set_group(Some(first));
+            }
+            tab_row.append(&tab);
+            tabs.push(tab);
+        }
+        tabs[0].set_active(true);
+        let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        side.add_css_class("oma-bible-pane");
+        side.append(&tab_row);
+        side.append(&pane_scroll);
 
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.append(&scroll);
-        body.append(&pane_scroll);
+        body.append(&side);
 
         let missing = adw::StatusPage::builder().icon_name("folder-download-symbolic").build();
         let fetch = gtk::Button::with_label("Fetch it");
-        fetch.add_css_class("suggested-action");
-        fetch.add_css_class("pill");
+        fetch.add_css_class("oma-primary");
         fetch.set_halign(gtk::Align::Center);
         missing.set_child(Some(&fetch));
 
@@ -423,10 +500,19 @@ impl BibleView {
         pages.set_vexpand(true);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let counts = gtk::Label::new(None);
+        counts.set_hexpand(true);
+        counts.set_halign(gtk::Align::Start);
+        counts.set_ellipsize(pango::EllipsizeMode::End);
+        let status = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        status.add_css_class("oma-status");
+        status.append(&counts);
+        status.append(&done);
         root.append(&bar_scroll);
+        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(&strip_scroll);
-        root.append(&second_scroll);
         root.append(&pages);
+        root.append(&status);
 
         let inner = Rc::new(Inner {
             library: RefCell::new(PathBuf::new()),
@@ -467,12 +553,33 @@ impl BibleView {
             cross_btn,
             pane_btn,
             done,
+            side,
+            tab: Cell::new(0),
+            tabs: tabs.clone(),
+            counts,
             size_css,
             on_fetch: RefCell::new(None),
             on_moved: RefCell::new(None),
         });
 
         // ---- what the controls do -----------------------------------------
+        for (n, tab) in tabs.iter().enumerate() {
+            let me = inner.clone();
+            tab.connect_toggled(move |tab| {
+                if tab.is_active() && me.tab.get() != n as u8 {
+                    me.tab.set(n as u8);
+                    me.fill_pane();
+                }
+            });
+        }
+        {
+            // Light or dark, the page's own colours are worked out again.
+            let me = inner.clone();
+            adw::StyleManager::default().connect_dark_notify(move |_| {
+                let me = me.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || me.tint());
+            });
+        }
         {
             let me = inner.clone();
             inner.version_dd.connect_selected_notify(move |dd| {
@@ -642,7 +749,7 @@ impl BibleView {
             inner.pane_btn.connect_toggled(move |b| {
                 if !me.setting.get() {
                     me.place.borrow_mut().pane = b.is_active();
-                    me.pane_scroll.set_visible(b.is_active());
+                    me.side.set_visible(b.is_active());
                 }
             });
         }
@@ -683,8 +790,11 @@ impl BibleView {
                     let noted = me
                         .word_at(x as i32, y as i32)
                         .is_some_and(|w| !me.marks.borrow().notes_at(w.book, w.at(), me.version().key()).is_empty());
-                    if noted && !me.pane_btn.is_active() {
-                        me.pane_btn.set_active(true);
+                    if noted {
+                        if !me.pane_btn.is_active() {
+                            me.pane_btn.set_active(true);
+                        }
+                        me.show_tab(1);
                     }
                     me.choose(Some((book, chapter, verse.max(1))));
                 }
@@ -773,6 +883,26 @@ impl BibleView {
         }
     }
 
+    /// The plan that is being read, as it now stands.
+    pub fn plan(&self) -> Option<Plan> {
+        self.inner.plan.borrow().clone()
+    }
+
+    /// What the translation on the page is called for short.
+    pub fn version_short(&self) -> &'static str {
+        self.inner.version().short()
+    }
+
+    /// Put the day's reading of a track of the plan on the page.
+    pub fn open_track(&self, track: usize) {
+        self.inner.open_track(track);
+    }
+
+    /// Ask what plan to read.
+    pub fn choose_plan(&self) {
+        self.inner.plan_dialog();
+    }
+
     /// Put the cursor in the box the Bible is searched from.
     pub fn focus_search(&self) {
         self.inner.search.grab_focus();
@@ -833,6 +963,56 @@ impl Inner {
         if let Err(e) = self.marks.borrow().save(&library) {
             eprintln!("omaverse: could not save the notes and colours: {e}");
         }
+    }
+
+    /// Show one of the pane's three.
+    fn show_tab(&self, tab: u8) {
+        if let Some(button) = self.tabs.get(tab as usize) {
+            button.set_active(true);
+        }
+    }
+
+    /// Give the page's own marks the theme's colours: verse numbers in the
+    /// colour of the English, your own notes' marks, and the words of Jesus.
+    fn tint(&self) {
+        let table = self.view.buffer().tag_table();
+        #[allow(deprecated)]
+        let context = self.view.style_context();
+        for (tag, colour) in [("number", "oma_purple"), ("mine", "oma_blue"), ("jesus", "oma_red")] {
+            #[allow(deprecated)]
+            let found = context.lookup_color(colour);
+            if let (Some(tag), Some(colour)) = (table.lookup(tag), found) {
+                tag.set_foreground_rgba(Some(&colour));
+            }
+        }
+    }
+
+    /// The counts at the foot: how much of the day's reading is done, and
+    /// how many places in this chapter are coloured.
+    fn say_status(&self) {
+        let mut parts = Vec::new();
+        if let Some(plan) = self.plan.borrow().as_ref() {
+            let today = plan.today();
+            let read = today.iter().filter(|(_, _, _, read)| *read).count();
+            parts.push(format!("{read} of {} of the day's readings done", today.len()));
+        }
+        let (book, chapter) = {
+            let place = self.place.borrow();
+            (BOOKS.iter().find(|b| b.0 == place.book || b.2 == place.book).map(|b| b.0), place.chapter)
+        };
+        let coloured = self
+            .marks
+            .borrow()
+            .highlight
+            .iter()
+            .filter(|h| book == Some(h.book.as_str()) && h.from[0] <= chapter && h.to[0] >= chapter)
+            .count();
+        parts.push(match coloured {
+            0 => "no highlights in this chapter".to_string(),
+            1 => "1 highlight in this chapter".to_string(),
+            n => format!("{n} highlights in this chapter"),
+        });
+        self.counts.set_text(&parts.join(" · "));
     }
 
     fn set_size(&self) {
@@ -929,7 +1109,7 @@ impl Inner {
             self.numbers.set_active(place.numbers);
             self.cross_btn.set_active(place.cross);
             self.pane_btn.set_active(place.pane);
-            self.pane_scroll.set_visible(place.pane);
+            self.side.set_visible(place.pane);
         }
         self.setting.set(false);
         self.set_size();
@@ -1000,6 +1180,10 @@ impl Inner {
         };
         self.heading.set_text(&heading);
         self.done.set_visible(self.track.get().is_some());
+        if let Some((passages, _)) = self.reading.borrow().as_ref() {
+            self.done.set_label(&format!("Mark {} read", bible::labels(passages)));
+        }
+        self.tint();
         self.fill_strip();
         self.paint_marks();
         self.paint_notes();
@@ -1028,6 +1212,7 @@ impl Inner {
 
     /// Lay the colours on the words.
     fn paint_marks(&self) {
+        self.say_status();
         let buffer = self.view.buffer();
         let (start, end) = buffer.bounds();
         for (key, _, _) in COLOURS {
@@ -1276,7 +1461,7 @@ impl Inner {
                 "Click a verse for your notes on it, the translators' notes, where else to look, and its \
                  words in the original.\n\nDrag over words and choose a colour above to mark them.",
             );
-            hint.add_css_class("dim-label");
+            hint.add_css_class("oma-sub");
             hint.set_margin_top(12);
             self.pane.append(&hint);
             return;
@@ -1287,8 +1472,10 @@ impl Inner {
         title.set_halign(gtk::Align::Start);
         self.pane.append(&title);
 
+        let tab = self.tab.get();
         // ---- your notes ----------------------------------------------------
-        self.pane.append(&caption("Notes"));
+        if tab == 1 {
+        self.pane.append(&caption("Your notes"));
         let mine = self.marks.borrow().notes_on(book, chapter, verse);
         for i in mine {
             let Some(note) = self.marks.borrow().note.get(i).cloned() else { continue };
@@ -1351,8 +1538,16 @@ impl Inner {
             }
         }
 
+        }
+
         // ---- where else to look ---------------------------------------------
-        if self.place.borrow().cross {
+        if tab == 0 && !self.place.borrow().cross {
+            let off = wrapped("Cross references are turned off. Turn on References under View to see them.");
+            off.add_css_class("oma-sub");
+            off.set_margin_top(12);
+            self.pane.append(&off);
+        }
+        if tab == 0 && self.place.borrow().cross {
             self.pane.append(&caption("Cross references"));
             if self.cross.borrow().is_none() {
                 *self.cross.borrow_mut() = CrossRefs::load();
@@ -1380,7 +1575,7 @@ impl Inner {
                         row.add_css_class("oma-bible-ref");
                         let inside = gtk::Box::new(gtk::Orientation::Vertical, 0);
                         let name = gtk::Label::new(Some(&to.label()));
-                        name.add_css_class("heading");
+                        name.add_css_class("oma-bible-refname");
                         name.set_halign(gtk::Align::Start);
                         inside.append(&name);
                         let said = self
@@ -1419,6 +1614,9 @@ impl Inner {
         }
 
         // ---- the original ---------------------------------------------------
+        if tab != 2 {
+            return;
+        }
         let corpus = if book < bible::MATTHEW { Corpus::Hebrew } else { Corpus::GreekNt };
         self.pane.append(&caption(if book < bible::MATTHEW { "Hebrew" } else { "Greek" }));
         if !corpus.missing().is_empty() {
@@ -1678,8 +1876,16 @@ impl Inner {
         if !plan.done() && plan.finished.last().is_some_and(|d| *d == today()) && plan.read.is_empty() {
             standing.push_str(" · today's is read, and next is");
         }
-        let label = gtk::Label::new(Some(&standing));
-        label.add_css_class("dim-label");
+        // What the plan is and where it stands, and which of the day's this is.
+        if let Some(track) = self.track.get() {
+            let today = plan.today();
+            if let Some((_, at, _, _)) = today.iter().find(|(i, _, _, _)| *i == track) {
+                standing.push_str(&format!(" · {} · {} of {}", at.name, track + 1, today.len()));
+            }
+        }
+        let label = gtk::Label::new(Some(&standing.to_uppercase()));
+        label.add_css_class("oma-eyebrow");
+        label.add_css_class("purple");
         self.strip.append(&label);
         for (i, track, reading, read) in plan.today() {
             let button = gtk::Button::with_label(&match read {
@@ -1691,7 +1897,8 @@ impl Inner {
                 false => format!("{}: click to read it", track.name),
             }));
             if self.track.get() == Some(i) {
-                button.add_css_class("suggested-action");
+                button.add_css_class("oma-secondary");
+                button.add_css_class("purple");
             } else if read {
                 button.add_css_class("flat");
             }

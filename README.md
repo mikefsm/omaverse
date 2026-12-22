@@ -184,6 +184,10 @@ saved. The outline pane folds the same sections with the same state.
 
 ### Toggles
 
+Over an outline are how many sections it has and its title; what heads the
+file is kept out of sight until the caret is put in it. **Collapse all** closes
+every section or opens them all, and the words are counted under the page.
+
 The document answers to the keys a Notion toggle list does:
 
 | Key | In a title |
@@ -288,12 +292,19 @@ Each word is a column with its annotations beneath it, and Hebrew lays out right
 to left. Sheets are `.toml` beside the outlines, and the file extension is what
 says which is which.
 
+A bar over the sheet chooses between **Sheet** and **Word by word**, shows or
+hides the rows under each word — *Gloss*, *Parsing*, *Dictionary form*, *Note* —
+and, under **Add a row…**, takes rows of your own naming. A row that is shown
+and not yet written is a dashed line where it will go. At the right is how many
+words are done, a word being done when it has a gloss and a parsing. The top of
+the window says where you are: the book, the passage, and what is open.
+
 #### Word by word
 
 A sheet sets the passage as a printed interlinear does: the words running on
 line after line, each with what you have written about it close beneath. That is
 for reading. For working a passage out, press **Word by word**: one word is
-shown, large, with the word before and the word after faint either side of it.
+shown, large, under its verse with the word marked in it.
 
 Under it are its gloss, its parsing and its dictionary form. The parsing is
 chosen, not typed: pick a part of speech and you are asked what that part of
@@ -302,7 +313,9 @@ and mood, and then a person and number, or for a participle a case, number and
 gender; a Hebrew verb its stem and form. What you choose is written out as you
 go (`verb aor act ind 3sg`, `qal perfect 3ms`), and the box can still be typed in
 for anything the choices do not reach. **+ Another part** keeps what is chosen
-and starts on another part of the same word, for a prefix or a suffix.
+and starts on another part of the same word, for a prefix or a suffix, and
+**Start this word over** clears what was chosen. Under the choices the parsing
+is said as written and in words, with what is still to choose.
 
 Where the sheet was filled in from a text, the eye beside a field shows the
 answer. The dictionary form is looked up, not worked out, so it is filled in
@@ -314,8 +327,8 @@ case*, *the tense and voice*) without being told the answer; `Enter` again
 goes on anyway. What the text says beyond the choices, as that an aorist is a
 second aorist or a verb deponent, is not held against you. `Page Up` and
 `Page Down` move either way without checking, and **Next unfinished** skips to the next word still lacking a
-gloss or a parsing. Everything is kept as it is entered. Press **Word by word**
-again to go back to the whole passage.
+gloss or a parsing. Everything is kept as it is entered. Press **Sheet**
+to go back to the whole passage.
 
 #### Filling a sheet from the text
 
@@ -357,9 +370,11 @@ masc` — so there is no table to keep to hand.
 
 ### Diagrams
 
-**Diagram**, on a sheet, opens a canvas with the sheet's words waiting in a row
-along the bottom. Pick a line type from the toolbar and click where it goes; drag
-a word onto a stroke and it is written along it.
+**Diagram this**, on a sheet, opens a canvas with the sheet's words waiting in a
+tray along the bottom. Pick a line type from the column at the left and click
+where it goes; drag a word onto a stroke and it is written along it. A word
+once placed stays in the tray, struck through, so the passage can still be read
+there.
 
 The line types are named under their buttons, and pointing at one says what it
 is for. They are in three rows, by where they come from:
@@ -406,7 +421,7 @@ drops it.
 
 Click a stroke or a word with the other mouse button (two fingers on a
 trackpad) for **Detach**, which lets go of whatever it is attached to and leaves
-it where it is, and **Remove**. Zoom is in the corner of the canvas; pinching, or
+it where it is, and **Remove**. Zoom is in the top corner of the canvas; pinching, or
 the wheel with `Ctrl` or `Cmd` held, zooms too.
 
 | While dragging | |
@@ -416,14 +431,38 @@ the wheel with `Ctrl` or `Cmd` held, zooms too.
 
 ### Home
 
-The program opens on a page of what there is to do: the reading plan's next
-sitting, the sermons that have a date still to come with how far off each is,
-and the documents last worked on. Everything on it is opened by clicking it.
-The house above the Library comes back to it.
+The program opens on a page of what there is to do, under the day's date:
+
+- **Today's reading**, in two halves. On the left the original-language plan,
+  on the right the English one. Each has what is next as its heading, the
+  sitting's passages as tiles (*Read*, *Up next*, *To read*; click one to
+  open it), a button to read what is next, and how far through the plan you
+  are. A plan that has not been made says so, with a button to make it.
+- **Reading streaks**: for each plan, how many days running its reading has
+  been finished and the most that has ever been, with the last seven days as
+  a row of circles, today's dashed while it is still to read.
+- **Coming up**: the sermons and studies that have a day ahead of them. The
+  soonest has a card of its own, with how far off it is and how many words
+  are still to write; the rest are a list, each with its words and a bar, or
+  *Ready* when it has come to its length. *All sermons* opens the Sermons
+  page.
+- **Carry on**: the documents last worked on, each named by its passage with
+  what it is and when it was last changed underneath.
+- **The year**: for each plan a square for every day of the last year, the
+  deeper the more that was read on it. Rest the pointer on a day to see what.
+  For the English plan a day is counted when it was finished; a day only
+  partly read is not kept anywhere, and is not shown.
+
+Everything on it is opened by clicking it, or with Tab and Enter. In a narrow
+window the parts go one above another. Its colours are the theme's own.
+
+Above the Library is a list of the pages that are not documents (*Home*,
+*Reading plan*, *Read*, *Bible*, *Sermons*), with the one that is showing
+marked.
 
 ### Reading
 
-Two buttons above the Library are for reading a text through, which is a
+*Reading plan* and *Read*, above the Library, are for reading a text through, which is a
 different thing from working a passage for a sermon.
 
 **Read** opens the Greek New Testament, the Hebrew Bible or the Septuagint at
@@ -436,6 +475,12 @@ colour at all, so the page grows plainer as you go.
 Click a word for its dictionary form, parsing, gloss and how often it occurs,
 and grade it there from 0 to 5. The grade is the form's, wherever it occurs.
 Nothing is graded for you: meeting a word marks it *seen* and no more.
+
+The bar over the page has the text, the book and the chapter, whether one
+verse is shown or the whole passage, and the size of the type. The word in
+hand is set out beside the page with a ladder of the six grades; under the page
+is how many of its words stand at each, and, on a passage of your plan, **Mark
+… read**.
 
 | Key | Does |
 | --- | --- |
@@ -477,7 +522,7 @@ that are to come.
 
 ### The Bible in English
 
-**Bible**, beside *Sermons* above the Library, is for reading the Bible in
+**Bible**, above the Library, is for reading the Bible in
 English: not working a passage, and not the Greek and Hebrew reading page,
 which is its own thing.
 
@@ -491,6 +536,10 @@ the arrows (`Alt+←`, `Alt+→`), or type a reference in *Go to* (`Ctrl+L`):
 The text is set in paragraphs, with its headings and its poetry in lines.
 *Verse a line* begins each verse on a line of its own instead, and *Numbers*
 shows or hides verse numbers and the marks of the translators' notes.
+
+*Verse a line*, *Numbers*, *References*, *Study* and the size of the type are
+under **View**, and the pane beside the text has three tabs: *References*,
+*Notes* and *Original*.
 
 Click a verse and the pane beside the text (*Study*) shows what there is on
 it:
@@ -507,7 +556,7 @@ it:
   words it was about.
 - **Translators' notes**, where the translation has them.
 - **Cross references**, the most agreed on first, each with its first verse;
-  click one to go there and *‹ Back* to return. *References* shows or hides
+  click one to go there and the arrow at the left of the bar to come back. *References* shows or hides
   them. They are those gathered at OpenBible.info (CC BY), which draw on the
   Treasury of Scripture Knowledge. Nearly every verse has some, so the text
   itself is not marked.
@@ -548,8 +597,8 @@ is the exception, being a year's readings or two years'. Such a plan still
 moves on only as you read, but the line above the page says how many days you
 are ahead of its dates or behind them.
 
-The day's readings sit above the page. Click one to read it and *Reading
-done* to tick it and go on to the next; when all are ticked the plan moves to
+The day's readings sit above the page. Click one to read it and *Mark … read*,
+under the page, to tick it and go on to the next; when all are ticked the plan moves to
 the next day. It follows your reading and not the calendar: nothing is ever
 overdue, and a plan left for a week is picked up where it was. *Take back the
 last day* and *Move to day* are in the same dialog.
@@ -583,18 +632,22 @@ Pressed again, it goes back to the theme. It is remembered.
 ### Writing a sermon
 
 A passage's `Sermon.md` does not open as an outline. It opens as a page to
-write on: one column of plain Markdown in a typewriter's face, with nothing
-beside the text that opens or closes. This is the way of writing of
+write on: one column of plain Markdown, in a serif face unless *Sermon
+typeface* in the menu is set to *Mono*, with nothing beside the text that opens
+or closes. This is the way of writing of
 [Omawrite](https://github.com/omacom/omawrite), the Markdown writing app that
 comes with Omarchy, brought inside so that a sermon is written where its
 passage was worked.
 
 The file is shown as it is written. A heading keeps its `#`, greyed back, and
 is set bold; a list keeps its bullets; emphasis is drawn, and its markers go
-out of sight until the caret comes to them. The word count is at the
-bottom right of the page: the words to be said, headings and frontmatter left
-out. Give the sermon a **Length** in its details, in words, and a bar beside
-the count fills as the sermon nears it.
+out of sight until the caret comes to them, as does what heads the file. Over
+the page are the sermon's title, its series, its day with how many days there
+are to go, and its place, with **Edit details**; at the right, how wide the
+column is, the size of the type, and **Beside**. The word count is under the
+page: the words to be said, headings and frontmatter left out. Give the sermon
+a **Length** in its details, in words, and a bar beside the count fills as the
+sermon nears it.
 
 | Key | Does |
 | --- | --- |

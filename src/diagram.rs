@@ -584,6 +584,7 @@ impl Diagram {
     }
 
     /// The words still waiting to be placed, in the order they read.
+    #[cfg(test)]
     pub fn bank(&self) -> Vec<&BankWord> {
         self.words.iter().filter(|w| !self.is_placed(&w.id)).collect()
     }

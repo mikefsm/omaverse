@@ -238,6 +238,11 @@ impl Plan {
         days
     }
 
+    /// The dates on which a sitting was finished.
+    pub fn finished_days(&self) -> Vec<String> {
+        self.sittings.iter().map(|s| s.date.clone()).collect()
+    }
+
     /// The days on which a day's reading was finished, as counts of days.
     fn days_done(&self) -> std::collections::BTreeSet<i64> {
         self.sittings.iter().filter_map(|s| crate::sermons::read_day(&s.date)).collect()

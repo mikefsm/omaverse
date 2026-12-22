@@ -171,6 +171,9 @@ impl WordGrid {
                 };
                 let number = gtk::Label::new(Some(mark));
                 number.add_css_class("oma-verse");
+                if !mark.is_empty() {
+                    number.add_css_class("oma-badge");
+                }
                 number.set_halign(gtk::Align::Start);
                 // The number sits where the verse begins: on the right in Hebrew.
                 number.set_direction(direction);
@@ -192,6 +195,14 @@ impl WordGrid {
                 let value = word.field(row).unwrap_or("");
                 let label = gtk::Label::new(Some(value));
                 label.add_css_class("oma-annot");
+                // The gloss and the parsing are each set in their own way,
+                // and a row not yet written is a line waiting to be.
+                if row == "gloss" || row == "parse" {
+                    label.add_css_class(row);
+                }
+                if value.is_empty() {
+                    label.add_css_class("oma-blank");
+                }
                 label.set_halign(gtk::Align::Center);
                 label.set_ellipsize(pango::EllipsizeMode::End);
                 label.set_max_width_chars(22);

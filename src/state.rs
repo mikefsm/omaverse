@@ -37,6 +37,9 @@ pub struct WindowState {
     /// The size of the type a sermon is written in, in points.
     #[serde(default)]
     pub write_size: Option<f64>,
+    /// The face a sermon is written in: serif, or mono. Serif when not said.
+    #[serde(default)]
+    pub write_face: Option<String>,
     /// How wide a sermon's column is: narrow, wide or extra.
     #[serde(default)]
     pub write_width: Option<String>,
