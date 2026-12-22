@@ -714,6 +714,8 @@ fn spans(text: &str) -> Vec<Span> {
 pub struct Bible {
     pub version: Version,
     books: Vec<Vec<Vec<Block>>>,
+    /// Every verse as its words alone, made the first time it is searched.
+    index: OnceLock<Vec<(usize, u16, u16, String)>>,
 }
 
 impl Bible {
@@ -744,7 +746,7 @@ impl Bible {
                 }
             }
         }
-        Bible { version, books }
+        Bible { version, books, index: OnceLock::new() }
     }
 
     pub fn chapter(&self, book: usize, chapter: u16) -> &[Block] {
@@ -787,6 +789,157 @@ impl Bible {
             }
         }
         out
+    }
+}
+
+// ---- searching -------------------------------------------------------------
+
+/// The words of a text as they are searched: lower case, with nothing that is
+/// not a letter or a figure, and where each stood in the text.
+fn words_of(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let mut open = false;
+    for (at, c) in text.char_indices() {
+        if !c.is_alphanumeric() {
+            open = false;
+            continue;
+        }
+        if !open {
+            out.push((at, at, String::new()));
+            open = true;
+        }
+        if let Some((_, end, word)) = out.last_mut() {
+            *end = at + c.len_utf8();
+            match c {
+                // The King James spells Judæa so; it is typed Judaea.
+                'æ' | 'Æ' => word.push_str("ae"),
+                c => word.extend(c.to_lowercase()),
+            }
+        }
+    }
+    out
+}
+
+/// What is looked for: one or more terms, all of which a verse must have.
+/// A term is a word, or words in a row; its last word may be only the start
+/// of one.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Query {
+    terms: Vec<(Vec<String>, bool)>,
+}
+
+impl Query {
+    /// Read what was typed. Words set apart by spaces are each looked for,
+    /// anywhere in the verse; words inside quotation marks are looked for
+    /// together and in that order; a star after a word finds every word that
+    /// begins with it.
+    pub fn parse(text: &str) -> Option<Query> {
+        let mut terms = Vec::new();
+        let mut quoted = false;
+        let mut piece = String::new();
+        let close = |piece: &mut String, whole: bool, terms: &mut Vec<(Vec<String>, bool)>| {
+            let pieces: Vec<String> = match whole {
+                true => vec![std::mem::take(piece)],
+                false => std::mem::take(piece).split_whitespace().map(str::to_string).collect(),
+            };
+            for piece in pieces {
+                let starts = piece.trim_end().ends_with('*');
+                let words: Vec<String> = words_of(&piece).into_iter().map(|w| w.2).collect();
+                if !words.is_empty() {
+                    terms.push((words, starts));
+                }
+            }
+        };
+        for c in text.chars() {
+            if matches!(c, '"' | '“' | '”') {
+                close(&mut piece, quoted, &mut terms);
+                quoted = !quoted;
+            } else {
+                piece.push(c);
+            }
+        }
+        close(&mut piece, quoted, &mut terms);
+        (!terms.is_empty()).then_some(Query { terms })
+    }
+
+    /// Whether a verse has every term. The verse is its words with a space
+    /// between each and one at either end.
+    fn found_in(&self, spaced: &str) -> bool {
+        self.terms.iter().all(|(words, starts)| {
+            let mut needle = format!(" {}", words.join(" "));
+            if !starts {
+                needle.push(' ');
+            }
+            spaced.contains(&needle)
+        })
+    }
+
+    /// Where in a verse the words looked for stand, as stretches of it.
+    pub fn marks(&self, text: &str) -> Vec<(usize, usize)> {
+        let words = words_of(text);
+        let mut out = Vec::new();
+        for (term, starts) in &self.terms {
+            for at in 0..words.len().saturating_sub(term.len() - 1) {
+                let fits = term.iter().enumerate().all(|(i, wanted)| {
+                    let word = &words[at + i].2;
+                    match *starts && i + 1 == term.len() {
+                        true => word.starts_with(wanted.as_str()),
+                        false => word == wanted,
+                    }
+                });
+                if fits {
+                    out.extend(words[at..at + term.len()].iter().map(|w| (w.0, w.1)));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+impl Bible {
+    fn index(&self) -> &Vec<(usize, u16, u16, String)> {
+        self.index.get_or_init(|| {
+            let mut out = Vec::new();
+            for (book, chapters) in self.books.iter().enumerate() {
+                for (c, blocks) in chapters.iter().enumerate() {
+                    let mut verse = 0u16;
+                    let mut text = String::new();
+                    let close = |verse: u16, text: &mut String, out: &mut Vec<(usize, u16, u16, String)>| {
+                        if verse > 0 {
+                            let words: Vec<String> = words_of(text).into_iter().map(|w| w.2).collect();
+                            out.push((book, c as u16 + 1, verse, format!(" {} ", words.join(" "))));
+                        }
+                        text.clear();
+                    };
+                    for block in blocks.iter().filter(|b| b.kind.is_text()) {
+                        for span in &block.spans {
+                            match span {
+                                Span::Verse(n) => {
+                                    close(verse, &mut text, &mut out);
+                                    verse = *n;
+                                }
+                                Span::Text(t, _) => text.push_str(t),
+                                Span::Note(_) => {}
+                            }
+                        }
+                        text.push(' ');
+                    }
+                    close(verse, &mut text, &mut out);
+                }
+            }
+            out
+        })
+    }
+
+    /// Every verse in a run of books that has what is looked for, in order.
+    pub fn search(&self, query: &Query, books: std::ops::Range<usize>) -> Vec<(usize, u16, u16)> {
+        self.index()
+            .iter()
+            .filter(|(book, _, _, words)| books.contains(book) && query.found_in(words))
+            .map(|(book, chapter, verse, _)| (*book, *chapter, *verse))
+            .collect()
     }
 }
 
@@ -1120,6 +1273,34 @@ mod tests {
         assert!(marks.notes_on(1, 1, 4).is_empty());
         let text = toml::to_string(&marks).expect("written");
         assert_eq!(toml::from_str::<Marks>(&text).expect("read"), marks);
+    }
+
+    #[test]
+    fn a_search_finds_words_phrases_and_beginnings_of_words() {
+        let lines = from_usfm(SAMPLE);
+        let bible = Bible::read(Version::Bsb, &format!("@\tGEN\n{lines}"));
+        let find = |text: &str| bible.search(&Query::parse(text).expect("a query"), 0..66);
+        assert_eq!(find("beginning"), [(0, 1, 1)]);
+        assert_eq!(find("LIGHT god"), [(0, 1, 2)]);
+        assert_eq!(find("\"there be light\""), [(0, 1, 2)]);
+        assert!(find("\"light there\"").is_empty());
+        // Whole words only, unless a star says otherwise.
+        assert!(find("heaven").is_empty());
+        assert_eq!(find("heaven*"), [(0, 2, 1)]);
+        assert_eq!(find("the"), [(0, 1, 1), (0, 1, 2), (0, 2, 1)]);
+        assert!(bible.search(&Query::parse("the").expect("a query"), 1..66).is_empty());
+        assert_eq!(Query::parse("  \"\" * "), None);
+        // A note is not the verse, and is not searched.
+        assert!(find("Corinthians").is_empty());
+
+        let text = "And God said, “Let there be light,” and there was light.";
+        let marked: Vec<&str> =
+            Query::parse("light god").expect("a query").marks(text).iter().map(|(a, b)| &text[*a..*b]).collect();
+        assert_eq!(marked, ["God", "light", "light"]);
+        let marked: Vec<&str> =
+            Query::parse("\"there w*\"").expect("a query").marks(text).iter().map(|(a, b)| &text[*a..*b]).collect();
+        assert_eq!(marked, ["there", "was"]);
+        assert_eq!(words_of("Judæa’s").iter().map(|w| w.2.as_str()).collect::<Vec<_>>(), ["judaea", "s"]);
     }
 
     /// Run by hand against what was fetched: `OMAVERSE_USFM_ZIP=… cargo test

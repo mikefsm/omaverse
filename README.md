@@ -512,6 +512,17 @@ takes colour off. With nothing selected the colour goes on the verse in hand.
 A colour belongs to the words of the translation it was made on; in another
 translation the verses it touched are coloured whole.
 
+*Search the Bible* (`Ctrl+F` on this page) finds every verse with the words
+you type, in the translation you are reading. Words set apart by spaces must
+all be in the verse, in any order; words in quotation marks must stand together
+in that order; a star finds every word that begins so, `love*` for *loved* and
+*loveth*. Whole words only, and capitals do not matter. What is found takes the
+pane: how many verses, how many in each book, and each verse with the words in
+bold. Click one to go to it; the list stays, so you can work down it. It can be
+narrowed to the Old Testament, the New, or the book that was open. Clicking a
+verse in the text gives the pane back to that verse, with a way back to the
+search at its head. Translators' notes and headings are not searched.
+
 **Plan…** starts a reading plan. Four are ready-made, each over one year or
 two: M'Cheyne's calendar; straight through from Genesis to Revelation; in
 about the order of events; and the Old Testament, the Psalms and Proverbs, and

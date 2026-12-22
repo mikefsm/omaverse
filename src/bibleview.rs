@@ -101,6 +101,17 @@ const COLOURS: [(&str, &str, &str); 5] = [
     ("orange", "Orange", "rgba(251,146,60,0.42)"),
 ];
 
+/// How many verses a search shows at first, and how many more each time
+/// more are asked for.
+const FIRST_HITS: usize = 120;
+
+/// What was searched for, and the verses that have it.
+struct Found {
+    typed: String,
+    query: bible::Query,
+    hits: Vec<(usize, u16, u16)>,
+}
+
 /// How many cross references are shown before the rest are asked for.
 const FIRST_REFS: usize = 8;
 
@@ -122,6 +133,14 @@ struct Inner {
     plan: RefCell<Option<Plan>>,
     track: Cell<Option<usize>>,
     strip: gtk::Box,
+    /// The last search; whether the pane is showing it and not a verse; how
+    /// much of the Bible it was made in, and the book that was open then.
+    found: RefCell<Option<Found>>,
+    searching: Cell<bool>,
+    scope: Cell<u32>,
+    scope_book: Cell<usize>,
+    hits_shown: Cell<usize>,
+    search: gtk::SearchEntry,
     words: RefCell<Vec<Word>>,
     /// The verse in hand: book, chapter and verse.
     chosen: Cell<Option<(usize, u16, u16)>>,
@@ -214,6 +233,11 @@ impl BibleView {
         bar.append(&chapter_dd);
         bar.append(&after);
         bar.append(&go_to);
+        let search = gtk::SearchEntry::builder().placeholder_text("Search the Bible").width_chars(18).build();
+        search.set_tooltip_text(Some(
+            "Find every verse with these words (Ctrl+F). \"In quotes\" for words together; love* for loved, loveth…",
+        ));
+        bar.append(&search);
         let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         gap.set_hexpand(true);
         bar.append(&gap);
@@ -404,6 +428,12 @@ impl BibleView {
             plan: RefCell::new(None),
             track: Cell::new(None),
             strip,
+            found: RefCell::new(None),
+            searching: Cell::new(false),
+            scope: Cell::new(0),
+            scope_book: Cell::new(0),
+            hits_shown: Cell::new(FIRST_HITS),
+            search,
             words: RefCell::new(Vec::new()),
             chosen: Cell::new(None),
             trail: RefCell::new(Vec::new()),
@@ -443,6 +473,11 @@ impl BibleView {
                 me.place.borrow_mut().version = version.key().to_string();
                 *me.bible.borrow_mut() = None;
                 me.load(true);
+                // What was found was found in the other translation.
+                let typed = me.found.borrow().as_ref().map(|f| f.typed.clone());
+                if let Some(typed) = typed {
+                    me.run_search(&typed);
+                }
             });
         }
         {
@@ -479,6 +514,13 @@ impl BibleView {
                     me.view.grab_focus();
                 }
                 None => entry.add_css_class("error"),
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.search.connect_activate(move |entry| {
+                me.scope_book.set(me.book());
+                me.run_search(&entry.text());
             });
         }
         {
@@ -581,6 +623,8 @@ impl BibleView {
                         .map(|w| (w.book, w.chapter, w.verse))
                 };
                 if let Some((book, chapter, verse)) = found {
+                    // A verse taken in hand has the pane, whatever was searched.
+                    me.searching.set(false);
                     me.choose(Some((book, chapter, verse.max(1))));
                 }
             });
@@ -596,7 +640,17 @@ impl BibleView {
                     me.go_to.grab_focus();
                     return glib::Propagation::Stop;
                 }
-                if me.go_to.has_focus() || me.go_to.first_child().is_some_and(|c| c.has_focus()) {
+                if ctrl && matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::F) {
+                    me.search.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                // In a box that is being typed in, the arrows are its own.
+                let typing = me
+                    .view
+                    .root()
+                    .and_then(|root| gtk::prelude::RootExt::focus(&root))
+                    .is_some_and(|w| w.is::<gtk::Text>());
+                if typing {
                     return glib::Propagation::Proceed;
                 }
                 let alt = state.contains(gtk::gdk::ModifierType::ALT_MASK);
@@ -634,6 +688,8 @@ impl BibleView {
         *self.inner.plan.borrow_mut() = Plan::load(library);
         self.inner.track.set(None);
         *self.inner.reading.borrow_mut() = None;
+        *self.inner.found.borrow_mut() = None;
+        self.inner.searching.set(false);
         let place = std::fs::read_to_string(crate::reading::folder(library).join("bible.toml"))
             .ok()
             .and_then(|text| toml::from_str(&text).ok())
@@ -654,6 +710,11 @@ impl BibleView {
             *self.inner.cross.borrow_mut() = None;
             self.inner.fill_pane();
         }
+    }
+
+    /// Put the cursor in the box the Bible is searched from.
+    pub fn focus_search(&self) {
+        self.inner.search.grab_focus();
     }
 
     /// Write out where reading is and how the page is set.
@@ -1064,8 +1125,25 @@ impl Inner {
 
     /// Fill the pane with what there is on the verse in hand.
     fn fill_pane(self: &Rc<Self>) {
+        // What a search found stays where it is while its verses are gone
+        // to, so the place in the list is not lost.
+        if self.searching.get() {
+            return;
+        }
         while let Some(child) = self.pane.first_child() {
             self.pane.remove(&child);
+        }
+        if let Some(found) = self.found.borrow().as_ref() {
+            let back = gtk::Button::with_label(&format!("‹ Search: {}", found.typed));
+            back.add_css_class("flat");
+            back.set_halign(gtk::Align::Start);
+            back.set_tooltip_text(Some("Back to what the search found"));
+            let me = self.clone();
+            back.connect_clicked(move |_| {
+                me.searching.set(true);
+                me.fill_search();
+            });
+            self.pane.append(&back);
         }
         let Some((book, chapter, verse)) = self.chosen.get() else {
             let hint = wrapped(
@@ -1266,6 +1344,164 @@ impl Inner {
         }
         self.save_marks();
         self.render(false);
+    }
+
+    // ---- searching ---------------------------------------------------------
+
+    /// The books a search is made in.
+    fn scope_books(&self) -> std::ops::Range<usize> {
+        match self.scope.get() {
+            1 => 0..bible::MATTHEW,
+            2 => bible::MATTHEW..BOOKS.len(),
+            3 => self.scope_book.get()..self.scope_book.get() + 1,
+            _ => 0..BOOKS.len(),
+        }
+    }
+
+    /// Look for what was typed and show what has it in the pane.
+    fn run_search(self: &Rc<Self>, typed: &str) {
+        let typed = typed.trim();
+        let Some(query) = bible::Query::parse(typed) else {
+            *self.found.borrow_mut() = None;
+            self.searching.set(false);
+            self.fill_pane();
+            return;
+        };
+        let hits = match self.bible.borrow().as_ref() {
+            Some(bible) => bible.search(&query, self.scope_books()),
+            None => return,
+        };
+        *self.found.borrow_mut() = Some(Found { typed: typed.to_string(), query, hits });
+        self.hits_shown.set(FIRST_HITS);
+        self.searching.set(true);
+        // The pane is where it is shown, so the pane is shown.
+        if !self.pane_btn.is_active() {
+            self.pane_btn.set_active(true);
+        }
+        self.fill_search();
+    }
+
+    /// Set out what the search found.
+    fn fill_search(self: &Rc<Self>) {
+        while let Some(child) = self.pane.first_child() {
+            self.pane.remove(&child);
+        }
+        let found = self.found.borrow();
+        let Some(found) = found.as_ref() else { return };
+        let bible = self.bible.borrow();
+        let Some(bible) = bible.as_ref() else { return };
+
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let title = gtk::Label::new(Some(&found.typed));
+        title.add_css_class("title-3");
+        title.set_halign(gtk::Align::Start);
+        title.set_hexpand(true);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        head.append(&title);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("flat");
+        close.set_tooltip_text(Some("Put the search away"));
+        let me = self.clone();
+        close.connect_clicked(move |_| {
+            me.search.set_text("");
+            *me.found.borrow_mut() = None;
+            me.searching.set(false);
+            me.fill_pane();
+        });
+        head.append(&close);
+        self.pane.append(&head);
+
+        let this_book = format!("{} only", BOOKS[self.scope_book.get().min(65)].2);
+        let scope = gtk::DropDown::from_strings(&["The whole Bible", "The Old Testament", "The New Testament", &this_book]);
+        scope.set_selected(self.scope.get());
+        scope.set_halign(gtk::Align::Start);
+        let me = self.clone();
+        let typed = found.typed.clone();
+        scope.connect_selected_notify(move |dd| {
+            me.scope.set(dd.selected());
+            let (me, typed) = (me.clone(), typed.clone());
+            // Not from inside the list that is about to be taken down.
+            glib::idle_add_local_once(move || me.run_search(&typed));
+        });
+        self.pane.append(&scope);
+
+        let count = match found.hits.len() {
+            0 => "No verse has it".to_string(),
+            1 => "1 verse".to_string(),
+            n => format!("{n} verses"),
+        };
+        let count = gtk::Label::new(Some(&format!("{count} · {}", bible.version.short())));
+        count.add_css_class("heading");
+        count.set_halign(gtk::Align::Start);
+        count.set_margin_top(6);
+        self.pane.append(&count);
+
+        // How many in each book, in the order of the books.
+        let mut by_book: Vec<(usize, usize)> = Vec::new();
+        for (book, _, _) in &found.hits {
+            match by_book.last_mut() {
+                Some((b, n)) if b == book => *n += 1,
+                _ => by_book.push((*book, 1)),
+            }
+        }
+        if by_book.len() > 1 {
+            let spread: Vec<String> = by_book.iter().map(|(b, n)| format!("{} {n}", BOOKS[*b].2)).collect();
+            let spread = wrapped(&spread.join(" · "));
+            spread.add_css_class("dim-label");
+            spread.add_css_class("caption");
+            self.pane.append(&spread);
+        }
+
+        let shown = found.hits.len().min(self.hits_shown.get());
+        for &(book, chapter, verse) in &found.hits[..shown] {
+            let row = gtk::Button::new();
+            row.add_css_class("flat");
+            row.add_css_class("oma-bible-ref");
+            let inside = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let name = gtk::Label::new(Some(&Passage::verse(book, chapter, verse).label()));
+            name.add_css_class("heading");
+            name.set_halign(gtk::Align::Start);
+            inside.append(&name);
+            // The verse, with the words looked for in bold.
+            let text = bible.verse(book, chapter, verse);
+            let mut marked = String::new();
+            let mut at = 0;
+            for (from, to) in found.query.marks(&text) {
+                marked.push_str(&glib::markup_escape_text(&text[at..from]));
+                marked.push_str("<b>");
+                marked.push_str(&glib::markup_escape_text(&text[from..to]));
+                marked.push_str("</b>");
+                at = to;
+            }
+            marked.push_str(&glib::markup_escape_text(&text[at..]));
+            let said = wrapped("");
+            said.set_markup(&marked);
+            said.add_css_class("oma-bible-said");
+            inside.append(&said);
+            row.set_child(Some(&inside));
+            let me = self.clone();
+            row.connect_clicked(move |_| {
+                me.trail.borrow_mut().clear();
+                me.back.set_visible(false);
+                me.show_chapter(book, chapter, Some(verse));
+            });
+            self.pane.append(&row);
+        }
+        if shown < found.hits.len() {
+            let more = gtk::Button::with_label(&format!("Show more ({} left)", found.hits.len() - shown));
+            more.set_halign(gtk::Align::Start);
+            more.set_margin_top(6);
+            let me = self.clone();
+            more.connect_clicked(move |_| {
+                // Kept where it was: only what is new is added below.
+                let at = me.pane_scroll.vadjustment().value();
+                me.hits_shown.set(me.hits_shown.get() + FIRST_HITS);
+                me.fill_search();
+                let scroll = me.pane_scroll.clone();
+                glib::idle_add_local_once(move || scroll.vadjustment().set_value(at));
+            });
+            self.pane.append(&more);
+        }
     }
 
     // ---- the plan ----------------------------------------------------------

@@ -1486,6 +1486,12 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                     a.canvas.zoom_fit();
                     glib::Propagation::Stop
                 }
+                // On the Bible page it is the Bible that is searched; the
+                // Library's search is still at its button.
+                gdk::Key::f | gdk::Key::F if a.stack.visible_child_name().as_deref() == Some("bible") => {
+                    a.bible.focus_search();
+                    glib::Propagation::Stop
+                }
                 gdk::Key::f | gdk::Key::F => {
                     a.show_search();
                     glib::Propagation::Stop
