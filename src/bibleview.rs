@@ -281,6 +281,10 @@ impl BibleView {
         erase.add_css_class("flat");
         erase.set_tooltip_text(Some("Take the colour off the words selected, or the verse in hand"));
         swatches.append(&erase);
+        let note_btn = gtk::Button::from_icon_name("document-edit-symbolic");
+        note_btn.add_css_class("flat");
+        note_btn.set_tooltip_text(Some("Write a note on the words selected, or on the verse in hand"));
+        swatches.append(&note_btn);
 
         let by_line = gtk::ToggleButton::with_label("Verse a line");
         by_line.set_tooltip_text(Some("Begin each verse on a line of its own, in place of paragraphs"));
@@ -374,6 +378,12 @@ impl BibleView {
             buffer.create_tag(Some(&format!("hl-{key}")), &[("background", &colour)]);
         }
         buffer.create_tag(Some("chosen"), &[("underline", &pango::Underline::Single), ("underline-rgba", &gtk::gdk::RGBA::new(0.4, 0.55, 1.0, 0.8))]);
+        // After the verse in hand, so that words with a note are still told
+        // from the rest of a verse that is underlined.
+        buffer.create_tag(
+            Some("noted"),
+            &[("underline", &pango::Underline::Double), ("underline-rgba", &gtk::gdk::RGBA::new(0.9, 0.45, 0.1, 1.0))],
+        );
 
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -558,6 +568,29 @@ impl BibleView {
         }
         {
             let me = inner.clone();
+            note_btn.connect_clicked(move |_| me.edit_note(None));
+        }
+        {
+            // Resting on words that have a note shows the note.
+            inner.view.set_has_tooltip(true);
+            let me = inner.clone();
+            inner.view.connect_query_tooltip(move |_, x, y, keyboard, tooltip| {
+                if keyboard {
+                    return false;
+                }
+                let Some(word) = me.word_at(x, y) else { return false };
+                let marks = me.marks.borrow();
+                let notes = marks.notes_at(word.book, word.at(), me.version().key());
+                if notes.is_empty() {
+                    return false;
+                }
+                let text: Vec<&str> = notes.iter().map(|i| marks.note[*i].text.as_str()).collect();
+                tooltip.set_text(Some(&text.join("\n\n")));
+                true
+            });
+        }
+        {
+            let me = inner.clone();
             inner.by_line.connect_toggled(move |b| {
                 if !me.setting.get() {
                     me.place.borrow_mut().by_line = b.is_active();
@@ -625,6 +658,13 @@ impl BibleView {
                 if let Some((book, chapter, verse)) = found {
                     // A verse taken in hand has the pane, whatever was searched.
                     me.searching.set(false);
+                    // Words with a note on them are clicked to read it.
+                    let noted = me
+                        .word_at(x as i32, y as i32)
+                        .is_some_and(|w| !me.marks.borrow().notes_at(w.book, w.at(), me.version().key()).is_empty());
+                    if noted && !me.pane_btn.is_active() {
+                        me.pane_btn.set_active(true);
+                    }
                     me.choose(Some((book, chapter, verse.max(1))));
                 }
             });
@@ -922,7 +962,8 @@ impl Inner {
         let mut words = Vec::new();
         {
             let marks = self.marks.borrow();
-            let mut page = Page { buffer: &buffer, words: &mut words, marks: &marks, numbers, by_line };
+            let version = bible.version.key();
+            let mut page = Page { buffer: &buffer, words: &mut words, marks: &marks, version, numbers, by_line };
             for passage in &sections {
                 for chapter in passage.from.0..=passage.to.0 {
                     page.chapter(bible.chapter(passage.book, chapter), passage, chapter);
@@ -940,6 +981,7 @@ impl Inner {
         self.done.set_visible(self.track.get().is_some());
         self.fill_strip();
         self.paint_marks();
+        self.paint_notes();
         self.paint_chosen();
         self.fill_pane();
         if to_top {
@@ -993,6 +1035,31 @@ impl Inner {
                 &buffer.iter_at_offset(last.to),
             );
         }
+    }
+
+    /// Underline the words that have notes on them.
+    fn paint_notes(&self) {
+        let buffer = self.view.buffer();
+        let (start, end) = buffer.bounds();
+        buffer.remove_tag_by_name("noted", &start, &end);
+        let version = self.version().key();
+        let words = self.words.borrow();
+        for note in &self.marks.borrow().note {
+            let (Some((from, to)), Some(passage)) = (note.stretch(version), bible::parse_passage(&note.at)) else {
+                continue;
+            };
+            let within = |w: &&Word| w.book == passage.book && w.at() >= from && w.at() <= to;
+            if let (Some(first), Some(last)) = (words.iter().find(within), words.iter().rev().find(within)) {
+                buffer.apply_tag_by_name("noted", &buffer.iter_at_offset(first.from), &buffer.iter_at_offset(last.to));
+            }
+        }
+    }
+
+    /// The word under a point of the page, if one is.
+    fn word_at(&self, x: i32, y: i32) -> Option<Word> {
+        let (bx, by) = self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x, y);
+        let offset = self.view.iter_at_location(bx, by)?.offset();
+        self.words.borrow().iter().find(|w| w.from <= offset && offset < w.to).copied()
     }
 
     fn paint_chosen(&self) {
@@ -1053,23 +1120,45 @@ impl Inner {
         self.paint_marks();
     }
 
-    /// The verses a note would be written against: those the selection
-    /// touches, or the verse in hand.
-    fn note_target(&self) -> Option<Passage> {
+    /// A note not yet written, on what it would be written against: the
+    /// words selected, or with nothing selected the verse in hand.
+    fn note_draft(&self) -> Option<Note> {
         let (first, last) = self.stretch()?;
         let words = self.words.borrow();
         let (a, b) = (words[first], words[last]);
-        Some(Passage { book: a.book, from: (a.chapter, a.verse.max(1)), to: (b.chapter, b.verse.max(1)) })
+        let at = Passage { book: a.book, from: (a.chapter, a.verse.max(1)), to: (b.chapter, b.verse.max(1)) }.label();
+        let buffer = self.view.buffer();
+        if !buffer.has_selection() {
+            return Some(Note { at, ..Note::default() });
+        }
+        // The words as they read, without the numbers that stand among them.
+        let read: Vec<String> = words[first..=last]
+            .iter()
+            .map(|w| buffer.text(&buffer.iter_at_offset(w.from), &buffer.iter_at_offset(w.to), false).to_string())
+            .collect();
+        Some(Note {
+            at,
+            version: Some(self.version().key().to_string()),
+            words: read.join(" ").trim_matches(|c: char| ",;:.—–-“”‘'\"()".contains(c)).to_string(),
+            from: Some(a.at()),
+            to: Some(b.at()),
+            ..Note::default()
+        })
     }
 
     /// Write a note, or change one that is there.
     fn edit_note(self: &Rc<Self>, existing: Option<usize>) {
-        let at = match existing {
-            Some(i) => self.marks.borrow().note.get(i).map(|n| n.at.clone()),
-            None => self.note_target().map(|p| p.label()),
+        let draft = match existing {
+            Some(i) => self.marks.borrow().note.get(i).cloned(),
+            None => self.note_draft(),
         };
-        let Some(at) = at else { return };
-        let dialog = adw::AlertDialog::new(Some(&format!("Note on {at}")), None);
+        let Some(draft) = draft else { return };
+        let dialog = adw::AlertDialog::new(Some(&format!("Note on {}", draft.at)), None);
+        if !draft.words.is_empty() {
+            let quoted: String = draft.words.chars().take(140).collect();
+            let more = if draft.words.chars().count() > 140 { "…" } else { "" };
+            dialog.set_body(&format!("“{quoted}{more}”"));
+        }
         let text = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
             .top_margin(8)
@@ -1113,7 +1202,7 @@ impl Inner {
                         }
                     }
                     None if written.is_empty() => {}
-                    None => marks.note.push(Note { at: at.clone(), text: written, written: today() }),
+                    None => marks.note.push(Note { text: written, written: today(), ..draft.clone() }),
                 }
             }
             me.save_marks();
@@ -1192,6 +1281,17 @@ impl Inner {
             remove.connect_clicked(move |_| me.remove_note(i));
             head.append(&remove);
             card.append(&head);
+            if !note.words.is_empty() {
+                // The words it is on, and whose words they are where that
+                // is not the translation on the page.
+                let theirs = note.version.as_deref().filter(|v| *v != self.version().key());
+                let quoted = wrapped(&match theirs.and_then(Version::from_key) {
+                    Some(version) => format!("“{}” ({})", note.words, version.short()),
+                    None => format!("“{}”", note.words),
+                });
+                quoted.add_css_class("oma-bible-quoted");
+                card.append(&quoted);
+            }
             let body = wrapped(&note.text);
             body.set_selectable(true);
             card.append(&body);
@@ -1200,7 +1300,7 @@ impl Inner {
         let add = gtk::Button::with_label("Write a note…");
         add.set_halign(gtk::Align::Start);
         add.set_margin_top(4);
-        add.set_tooltip_text(Some("On this verse, or on the verses selected"));
+        add.set_tooltip_text(Some("On the words selected, or with nothing selected on this verse"));
         let me = self.clone();
         add.connect_clicked(move |_| me.edit_note(None));
         self.pane.append(&add);
@@ -1737,7 +1837,7 @@ impl Inner {
             Rc::new(move |what: &str, a_day: f64| {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 let entry = gtk::Entry::builder()
-                    .placeholder_text("Psalms · Matthew-John · Isaiah 40-66 · NT")
+                    .placeholder_text("Psalms · Matthew-John · Isaiah 40-66 · NT · Tanakh")
                     .text(what)
                     .hexpand(true)
                     .build();
@@ -1864,6 +1964,7 @@ struct Page<'a> {
     buffer: &'a gtk::TextBuffer,
     words: &'a mut Vec<Word>,
     marks: &'a Marks,
+    version: &'a str,
     numbers: bool,
     by_line: bool,
 }
@@ -1941,7 +2042,7 @@ impl Page<'_> {
                         if self.numbers {
                             self.put(&format!("{verse}\u{a0}"), &["number"]);
                         }
-                        if !self.marks.notes_on(book, chapter, verse).is_empty() {
+                        if self.marks.noted_whole(book, chapter, verse, self.version) {
                             self.put("✎\u{a0}", &["mine"]);
                         }
                         trim = true;

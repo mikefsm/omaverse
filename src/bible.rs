@@ -1038,13 +1038,36 @@ pub struct Highlight {
     pub colour: String,
 }
 
-/// Something written against a verse or verses, whatever the translation.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// Something written against a verse or verses, or against words of them.
+/// A note on verses is on them whatever the translation. A note on words is
+/// on the words of the translation it was written in; in another it is a note
+/// on the verses those words are in.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Note {
     pub at: String,
     pub text: String,
     #[serde(default)]
     pub written: String,
+    /// For a note on words: the translation, the words as they read, and the
+    /// first and the last of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub words: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<At>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<At>,
+}
+
+impl Note {
+    /// The words it is on in a translation, where it is on words of that one.
+    pub fn stretch(&self, version: &str) -> Option<(At, At)> {
+        match (&self.version, self.from, self.to) {
+            (Some(v), Some(from), Some(to)) if v == version => Some((from, to)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -1079,6 +1102,25 @@ impl Marks {
             .iter()
             .enumerate()
             .filter(|(_, n)| parse_passage(&n.at).is_some_and(|p| p.book == book && p.holds(chapter, verse)))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Whether a verse has a note that is on the verse and not on words of
+    /// it, as this translation sees it: such a verse is marked at its number.
+    pub fn noted_whole(&self, book: usize, chapter: u16, verse: u16, version: &str) -> bool {
+        self.notes_on(book, chapter, verse).into_iter().any(|i| self.note[i].stretch(version).is_none())
+    }
+
+    /// The notes on a word of a translation, by their place in the list.
+    pub fn notes_at(&self, book: usize, at: At, version: &str) -> Vec<usize> {
+        self.note
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.stretch(version).is_some_and(|(from, to)| at >= from && at <= to)
+                    && parse_passage(&n.at).is_some_and(|p| p.book == book)
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -1263,8 +1305,8 @@ mod tests {
     fn a_note_is_found_on_each_verse_it_takes_in() {
         let marks = Marks {
             note: vec![
-                Note { at: "Genesis 1:3-5".into(), text: "light".into(), written: String::new() },
-                Note { at: "Genesis 1".into(), text: "the week".into(), written: String::new() },
+                Note { at: "Genesis 1:3-5".into(), text: "light".into(), ..Note::default() },
+                Note { at: "Genesis 1".into(), text: "the week".into(), ..Note::default() },
             ],
             ..Marks::default()
         };
@@ -1273,6 +1315,33 @@ mod tests {
         assert!(marks.notes_on(1, 1, 4).is_empty());
         let text = toml::to_string(&marks).expect("written");
         assert_eq!(toml::from_str::<Marks>(&text).expect("read"), marks);
+    }
+
+    #[test]
+    fn a_note_on_words_is_on_them_in_its_own_translation_and_on_the_verse_in_another() {
+        let mut marks = Marks::default();
+        marks.note.push(Note {
+            at: "John 1:1".into(),
+            text: "pros".into(),
+            version: Some("bsb".into()),
+            words: "with God".into(),
+            from: Some([1, 1, 10]),
+            to: Some([1, 1, 11]),
+            ..Note::default()
+        });
+        assert_eq!(marks.notes_at(42, [1, 1, 10], "bsb"), [0]);
+        assert!(marks.notes_at(42, [1, 1, 9], "bsb").is_empty());
+        assert!(marks.notes_at(42, [1, 1, 10], "kjv").is_empty());
+        assert!(marks.notes_at(0, [1, 1, 10], "bsb").is_empty());
+        // The verse is not marked at its number where the words themselves are.
+        assert!(!marks.noted_whole(42, 1, 1, "bsb"));
+        assert!(marks.noted_whole(42, 1, 1, "kjv"));
+        assert_eq!(marks.notes_on(42, 1, 1), [0]);
+        let text = toml::to_string(&marks).expect("written");
+        assert_eq!(toml::from_str::<Marks>(&text).expect("read"), marks);
+        // A note written before there were notes on words is still read.
+        let old: Marks = toml::from_str("[[note]]\nat = \"John 1:1\"\ntext = \"x\"\nwritten = \"2026-12-22\"\n").expect("read");
+        assert!(old.noted_whole(42, 1, 1, "bsb"));
     }
 
     #[test]

@@ -495,9 +495,15 @@ shows or hides verse numbers and the marks of the translators' notes.
 Click a verse and the pane beside the text (*Study*) shows what there is on
 it:
 
-- **Notes** you have written on it. *Write a note…* is on that verse, or on
-  the verses selected if you have dragged over several. A verse with a note
-  carries a small pencil.
+- **Notes** you have written on it. A note is on a verse, or on words: drag
+  over a word or a phrase and click the pencil beside the colours (or *Write
+  a note…* in the pane), and the note is on those words, which are underlined
+  twice from then on. Rest the pointer on them to read the note, or click
+  them to have it in the pane, where it can be changed or deleted. With
+  nothing selected the note is on the verse in hand, which then carries a
+  small pencil at its number. A note on words belongs to the translation it
+  was written in; in another it is shown as a note on the verse, with the
+  words it was about.
 - **Translators' notes**, where the translation has them.
 - **Cross references**, the most agreed on first, each with its first verse;
   click one to go there and *‹ Back* to return. *References* shows or hides
@@ -523,12 +529,15 @@ narrowed to the Old Testament, the New, or the book that was open. Clicking a
 verse in the text gives the pane back to that verse, with a way back to the
 search at its head. Translators' notes and headings are not searched.
 
-**Plan…** starts a reading plan. Four are ready-made, each over one year or
+**Plan…** starts a reading plan. Five are ready-made, each over one year or
 two: M'Cheyne's calendar; straight through from Genesis to Revelation; in
-about the order of events; and the Old Testament, the Psalms and Proverbs, and
-the New Testament each day, finishing together. *One of my own* is one track
+about the order of events; the Old Testament, the Psalms and Proverbs, and
+the New Testament each day, finishing together; and the Old Testament alone
+in the order of the Hebrew Bible, the Law, the Prophets and the Writings,
+ending in Chronicles. *One of my own* is one track
 or several read side by side, each a list of books (`Psalms`, `Matthew-John`,
-`Isaiah 40-66`, `NT`) and how many chapters of it a day; a track marked
+`Isaiah 40-66`, `NT`; `Tanakh`, `Torah`, `Prophets` and `Writings` are the
+Hebrew Bible and its parts in its own order) and how many chapters of it a day; a track marked
 *again* begins again when it is read through, while the plan lasts.
 
 The day's readings sit above the page. Click one to read it and *Reading

@@ -127,6 +127,7 @@ button.oma-chip-pick { padding: 5px 14px; min-height: 34px; min-width: 0; font-w
 .oma-bible-pane { border-left: 1px solid alpha(currentColor, 0.15); }
 .oma-bible-note { padding: 6px 8px; border-radius: 8px; background: alpha(currentColor, 0.06); margin-top: 4px; }
 .oma-bible-ref { padding: 4px 6px; }
+.oma-bible-quoted { font-style: italic; opacity: 0.8; margin-bottom: 4px; }
 .oma-bible-said { font-size: 0.9em; font-weight: normal; opacity: 0.75; }
 .oma-swatch-button { min-width: 0; min-height: 0; padding: 7px; }
 .oma-bible-original { font-size: 15pt; font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; }

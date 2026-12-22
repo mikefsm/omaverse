@@ -248,11 +248,12 @@ pub enum Ready {
     Straight,
     Chronological,
     OldAndNew,
+    Tanakh,
 }
 
 impl Ready {
-    pub fn all() -> [Ready; 4] {
-        [Ready::MCheyne, Ready::Straight, Ready::Chronological, Ready::OldAndNew]
+    pub fn all() -> [Ready; 5] {
+        [Ready::MCheyne, Ready::Straight, Ready::Chronological, Ready::OldAndNew, Ready::Tanakh]
     }
 
     pub fn label(self) -> &'static str {
@@ -261,6 +262,7 @@ impl Ready {
             Ready::Straight => "Straight through",
             Ready::Chronological => "In the order of events",
             Ready::OldAndNew => "Old and New Testament each day",
+            Ready::Tanakh => "The Old Testament in Tanakh order",
         }
     }
 
@@ -279,6 +281,11 @@ impl Ready {
             Ready::OldAndNew => {
                 "Three readings a day that finish together: the Old Testament, the Psalms and Proverbs, \
                  and the New Testament."
+            }
+            Ready::Tanakh => {
+                "The Old Testament alone, in the order of the Hebrew Bible: the Law; the Prophets, Joshua \
+                 to Kings and then Isaiah to Malachi; and the Writings, from the Psalms to Chronicles. For \
+                 the New Testament beside it, make a plan of your own with a track of Tanakh and one of NT."
             }
         }
     }
@@ -316,6 +323,9 @@ impl Ready {
                         again: false,
                     },
                 ]
+            }
+            Ready::Tanakh => {
+                vec![Track { name: "Reading".into(), readings: spread(&in_order(TANAKH), days), again: false }]
             }
         };
         Plan { name, tracks, ..Plan::default() }
@@ -361,9 +371,24 @@ const CHRONOLOGICAL: &str = "Genesis 1-11; Job; Genesis 12-50; Exodus; Leviticus
     Romans; Acts 20-28; Ephesians; Philippians; Colossians; Philemon; 1 Timothy; Titus; 1 Peter; \
     Hebrews; 2 Timothy; 2 Peter; Jude; 1 John; 2 John; 3 John; Revelation";
 
+/// The Old Testament as the Hebrew Bible orders it, in its three parts.
+const TORAH: &str = "Genesis; Exodus; Leviticus; Numbers; Deuteronomy";
+const PROPHETS: &str = "Joshua; Judges; 1 Samuel; 2 Samuel; 1 Kings; 2 Kings; Isaiah; Jeremiah; Ezekiel; \
+    Hosea; Joel; Amos; Obadiah; Jonah; Micah; Nahum; Habakkuk; Zephaniah; Haggai; Zechariah; Malachi";
+const WRITINGS: &str = "Psalms; Proverbs; Job; Song of Solomon; Ruth; Lamentations; Ecclesiastes; Esther; \
+    Daniel; Ezra; Nehemiah; 1 Chronicles; 2 Chronicles";
+const TANAKH: &[&str] = &[TORAH, PROPHETS, WRITINGS];
+
 fn chronological() -> Vec<(usize, u16)> {
-    bible::parse_passages(CHRONOLOGICAL)
-        .unwrap_or_default()
+    in_order(&[CHRONOLOGICAL])
+}
+
+/// The chapters of lists of books and parts of books, in the order given.
+fn in_order(lists: &[&str]) -> Vec<(usize, u16)> {
+    lists
+        .iter()
+        .flat_map(|list| bible::parse_passages(list).unwrap_or_default())
+        .collect::<Vec<Passage>>()
         .iter()
         .flat_map(|p| (p.from.0..=p.to.0).map(move |c| (p.book, c)))
         .collect()
@@ -385,6 +410,18 @@ pub fn chapters_named(text: &str) -> Option<Vec<(usize, u16)>> {
             "gospels" => Some(MATTHEW..MATTHEW + 4),
             _ => None,
         };
+        // The Hebrew Bible and its parts, in its own order.
+        let hebrew: Option<&[&str]> = match whole.as_str() {
+            "tanakh" | "tanach" | "hebrewbible" => Some(TANAKH),
+            "torah" | "law" | "thelaw" | "pentateuch" => Some(&[TORAH]),
+            "prophets" | "theprophets" | "neviim" => Some(&[PROPHETS]),
+            "writings" | "thewritings" | "ketuvim" => Some(&[WRITINGS]),
+            _ => None,
+        };
+        if let Some(lists) = hebrew {
+            out.extend(in_order(lists));
+            continue;
+        }
         if let Some(books) = books {
             out.extend(chapters_of(books));
             continue;
@@ -483,6 +520,29 @@ mod tests {
         }
         let straight = Ready::Straight.make(1);
         assert!(straight.tracks[0].readings[0].starts_with("Genesis 1-"));
+
+        // The Tanakh is the Old Testament and no more, and ends in Chronicles.
+        for years in [1, 2] {
+            let plan = Ready::Tanakh.make(years);
+            let readings = &plan.tracks[0].readings;
+            assert_eq!(readings.len(), 365 * years);
+            assert!(readings.iter().all(|r| !r.is_empty()));
+            let mut counted = HashMap::new();
+            count(readings, &mut counted);
+            each_verse(|book| u32::from(book < MATTHEW), &counted, &plan.name);
+            assert!(readings[0].starts_with("Genesis 1"));
+            assert!(readings[365 * years - 1].starts_with("2 Chronicles"), "{}", readings[365 * years - 1]);
+        }
+        let books = |text: &str| {
+            let mut seen: Vec<usize> = chapters_named(text).expect("named").into_iter().map(|(b, _)| b).collect();
+            seen.dedup();
+            seen
+        };
+        assert_eq!(books("Tanakh").len(), 39);
+        assert_eq!(books("Torah"), [0, 1, 2, 3, 4]);
+        assert_eq!(books("Prophets")[..8], [5, 6, 8, 9, 10, 11, 22, 23]);
+        assert_eq!(books("Writings"), [18, 19, 17, 21, 7, 24, 20, 16, 26, 14, 15, 12, 13]);
+        assert_eq!(chapters_named("Tanakh, NT").expect("named").len(), 1189);
         assert!(straight.tracks[0].readings[364].ends_with("-22"));
     }
 
