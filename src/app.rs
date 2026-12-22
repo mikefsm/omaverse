@@ -123,6 +123,19 @@ button.oma-chip-pick { padding: 5px 14px; min-height: 34px; min-width: 0; font-w
 .oma-read-panel { padding: 10px 28px 12px 28px; border-top: 1px solid alpha(currentColor, 0.15); }
 .oma-read-word { font-size: 20pt; font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; }
 .oma-read-gloss { font-size: 12pt; }
+.oma-bible { font-family: 'Literata','Source Serif 4','Source Serif Pro','Charter','Iowan Old Style','Georgia','DejaVu Serif',serif; }
+.oma-bible-pane { border-left: 1px solid alpha(currentColor, 0.15); }
+.oma-bible-note { padding: 6px 8px; border-radius: 8px; background: alpha(currentColor, 0.06); margin-top: 4px; }
+.oma-bible-ref { padding: 4px 6px; }
+.oma-bible-said { font-size: 0.9em; font-weight: normal; opacity: 0.75; }
+.oma-swatch-button { min-width: 0; min-height: 0; padding: 7px; }
+.oma-bible-original { font-size: 15pt; font-family: 'SBL BibLit','SBL Hebrew','SBL Greek',serif; }
+.oma-swatch { min-width: 16px; min-height: 16px; border-radius: 8px; }
+.oma-swatch-yellow { background: #facc15; }
+.oma-swatch-green { background: #4ac878; }
+.oma-swatch-blue { background: #60a5fa; }
+.oma-swatch-pink { background: #f472b6; }
+.oma-swatch-orange { background: #fb923c; }
 .oma-zoom { background: @window_bg_color; border-radius: 8px; opacity: 0.92; }
 .oma-kinds { padding: 4px 0 0 0; }
 .oma-kinds-title { font-size: 0.72em; font-weight: 700; opacity: 0.55; }
@@ -292,8 +305,10 @@ pub struct App {
     /// Set while what is being fetched was not asked for, so that failing
     /// says nothing.
     fetch_quiet: Cell<bool>,
+    bible_fetching: Cell<bool>,
     reader: crate::reader::Reader,
     planner: crate::planner::Planner,
+    bible: crate::bibleview::BibleView,
     /// Every sermon and its day, a year at a time. See `sermons`.
     sermons: crate::sermons::Sermons,
     sheet: RefCell<Option<Interlinear>>,
@@ -616,6 +631,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     let stepper = Stepper::new();
     let reader = crate::reader::Reader::new();
     let planner = crate::planner::Planner::new();
+    let bible = crate::bibleview::BibleView::new();
     let sermons = crate::sermons::Sermons::new();
     let canvas = Canvas::new();
 
@@ -628,6 +644,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     stack.add_named(&canvas.root, Some("diagram"));
     stack.add_named(&reader.root, Some("reader"));
     stack.add_named(&planner.root, Some("plan"));
+    stack.add_named(&bible.root, Some("bible"));
     stack.add_named(&sermons.root, Some("sermons"));
     stack.set_visible_child_name("empty");
 
@@ -681,13 +698,20 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
     // The sermons, and the days they are for.
     let sermons_btn = gtk::Button::with_label("Sermons");
     sermons_btn.set_tooltip_text(Some("Every sermon and study and its day: the year as a table, and as a wheel"));
-    sermons_btn.set_margin_start(8);
-    sermons_btn.set_margin_end(8);
-    sermons_btn.set_margin_bottom(6);
+    sermons_btn.set_hexpand(true);
+    // The Bible in English, for reading and not for working a passage.
+    let bible_btn = gtk::Button::builder().label("Bible").hexpand(true).build();
+    bible_btn.set_tooltip_text(Some("Read the Bible in English where you left off"));
+    let second_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    second_bar.set_margin_start(8);
+    second_bar.set_margin_end(8);
+    second_bar.set_margin_bottom(6);
+    second_bar.append(&bible_btn);
+    second_bar.append(&sermons_btn);
     lib_scroll.set_vexpand(true);
     let side_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     side_box.append(&reading_bar);
-    side_box.append(&sermons_btn);
+    side_box.append(&second_bar);
     side_box.append(&lib_scroll);
     sidebar.set_content(Some(&side_box));
 
@@ -903,8 +927,10 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         fetching: Cell::new(false),
         fetch_queue: RefCell::new(Vec::new()),
         fetch_quiet: Cell::new(false),
+        bible_fetching: Cell::new(false),
         reader,
         planner,
+        bible,
         sermons,
         sheet: RefCell::new(None),
         sheet_history: RefCell::new(Default::default()),
@@ -1058,6 +1084,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         let library = app.cfg.borrow().outline_dir.clone();
         app.reader.set_library(&library);
         app.planner.set_library(&library);
+        app.bible.set_library(&library);
         app.sermons.set_library(&library);
         let a = app.clone();
         sermons_btn.connect_clicked(move |_| a.show_sermons());
@@ -1134,6 +1161,18 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
         app.reader.connect_fetch(move |corpus| a.fetch_corpus(corpus));
         let a = app.clone();
         app.planner.connect_fetch(move |corpus| a.fetch_corpus(corpus));
+        let a = app.clone();
+        bible_btn.connect_clicked(move |_| a.show_bible());
+        let a = app.clone();
+        app.bible.connect_moved(move || {
+            if a.stack.visible_child_name().as_deref() == Some("bible") {
+                let title = a.bible.title();
+                a.wtitle.set_title(&title);
+                a.window.set_title(Some(&format!("{title} — Omaverse")));
+            }
+        });
+        let a = app.clone();
+        app.bible.connect_fetch(move |what| a.fetch_bible(what));
     }
     {
         let a = app.clone();
@@ -1806,6 +1845,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
                 a.save_state();
             }
             a.reader.save();
+            a.bible.save();
             glib::ControlFlow::Continue
         });
     }
@@ -1815,6 +1855,7 @@ pub fn build(gapp: &adw::Application, cli: Option<PathBuf>) -> Rc<App> {
             a.save_doc();
             a.save_state();
             a.reader.save();
+            a.bible.save();
             a.save_window_state();
             glib::Propagation::Proceed
         });
@@ -5146,12 +5187,14 @@ impl App {
                 // Reading is kept in the Library, so it changes with it.
                 me.reader.set_library(&dir);
                 me.planner.set_library(&dir);
+                me.bible.set_library(&dir);
                 me.sermons.set_library(&dir);
                 let showing = me.stack.visible_child_name();
                 match showing.as_deref() {
                     Some("sermons") => me.sermons.show(),
                     Some("plan") => me.planner.show(),
                     Some("reader") => me.reader.resume(),
+                    Some("bible") => me.bible.show(),
                     _ => {}
                 }
             }
@@ -6428,6 +6471,7 @@ impl App {
             self.dirty_state.set(false);
         }
         self.reader.save();
+        self.bible.save();
         self.close_document();
         self.details_bar.set_visible(false);
         self.libbox.unselect_all();
@@ -6540,6 +6584,7 @@ impl App {
         self.details_bar.set_visible(false);
         self.libbox.unselect_all();
         self.reader.save();
+        self.bible.save();
         self.sermons.show();
         self.stack.set_visible_child_name("sermons");
         self.wtitle.set_title("Sermons");
@@ -6560,6 +6605,7 @@ impl App {
         self.details_bar.set_visible(false);
         self.libbox.unselect_all();
         self.reader.save();
+        self.bible.save();
         let title = if plan {
             self.planner.show();
             "Reading plan".to_string()
@@ -6570,6 +6616,95 @@ impl App {
         self.wtitle.set_title(&title);
         self.wtitle.set_subtitle("Reading");
         self.window.set_title(Some(&format!("{title} — Omaverse")));
+    }
+
+    /// Show the Bible in English, in place of a document.
+    fn show_bible(&self) {
+        self.dismiss_removal_offer();
+        if self.path.borrow().is_some() {
+            self.save_doc();
+            self.save_state();
+            self.dirty_doc.set(false);
+            self.dirty_state.set(false);
+        }
+        self.close_document();
+        self.details_bar.set_visible(false);
+        self.libbox.unselect_all();
+        self.reader.save();
+        self.bible.save();
+        self.stack.set_visible_child_name("bible");
+        self.wtitle.set_subtitle("Bible");
+        self.bible.show();
+        let title = self.bible.title();
+        self.wtitle.set_title(&title);
+        self.window.set_title(Some(&format!("{title} — Omaverse")));
+    }
+
+    /// Fetch something the Bible page asked for: a translation, the cross
+    /// references, or the Hebrew or Greek behind a verse.
+    fn fetch_bible(self: &Rc<Self>, what: crate::bibleview::Fetch) {
+        use crate::bibleview::Fetch;
+        use crate::bible;
+        let (url, to, named) = match what {
+            Fetch::Original(corpus) => return self.fetch_corpus(corpus),
+            Fetch::Version(version) => (version.url(), version.fetched(), version.label().to_string()),
+            Fetch::CrossRefs => (bible::CROSS_URL, bible::cross_fetched(), "cross references".to_string()),
+        };
+        if self.bible_fetching.replace(true) {
+            return;
+        }
+        if let Some(dir) = to.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let fetching = adw::Toast::new(&format!("Fetching the {named} — this happens once"));
+        fetching.set_timeout(0);
+        self.toasts.add_toast(fetching.clone());
+        let failed = {
+            let me = self.clone();
+            let fetching = fetching.clone();
+            let to = to.clone();
+            move |why: String| {
+                eprintln!("omaverse: could not fetch the {named}: {why}");
+                let _ = std::fs::remove_file(&to);
+                fetching.dismiss();
+                me.bible_fetching.set(false);
+                me.toasts.add_toast(adw::Toast::new("Could not fetch it — check the connection"));
+            }
+        };
+        let command = [
+            std::ffi::OsStr::new("curl"),
+            "--fail".as_ref(),
+            "--silent".as_ref(),
+            "--location".as_ref(),
+            "--output".as_ref(),
+            to.as_os_str(),
+            url.as_ref(),
+        ];
+        let fetch = match gio::Subprocess::newv(&command, gio::SubprocessFlags::NONE) {
+            Ok(fetch) => fetch,
+            Err(e) => return failed(e.to_string()),
+        };
+        let running = fetch.clone();
+        let me = self.clone();
+        fetch.wait_async(gio::Cancellable::NONE, move |done| {
+            if done.is_err() || !running.is_successful() {
+                return failed(format!("curl left with {}", running.exit_status()));
+            }
+            let made = match what {
+                Fetch::Version(version) => version.assemble(),
+                _ => bible::cross_assemble(),
+            };
+            if let Err(e) = made {
+                return failed(e.to_string());
+            }
+            fetching.dismiss();
+            me.bible_fetching.set(false);
+            me.bible.refresh();
+            // With a translation come the cross references, unasked.
+            if matches!(what, Fetch::Version(_)) && !bible::cross_local().exists() {
+                me.fetch_bible(Fetch::CrossRefs);
+            }
+        });
     }
 
     /// Fetch the texts that are not on this machine, when the program is
@@ -6636,6 +6771,9 @@ impl App {
             if matches!(showing.as_deref(), Some("reader") | Some("plan")) {
                 self.reader.refresh();
                 self.planner.refresh();
+            }
+            if showing.as_deref() == Some("bible") {
+                self.bible.refresh();
             }
             if showing.as_deref() == Some("reader") {
                 self.wtitle.set_title(&self.reader.title());
@@ -6788,7 +6926,10 @@ impl App {
             .build();
         column.append(&tags);
 
-        column.append(&caption("Length"));
+        // A length to come to and the readings of a service belong to a
+        // sermon; other teaching is not asked for them.
+        let length_caption = caption("Length");
+        column.append(&length_caption);
         let goal = gtk::Entry::builder()
             .text(found.word_goal.map(|n| passage::thousands(n as usize)).unwrap_or_default())
             .placeholder_text("How many words it should run to — 3,000")
@@ -6796,7 +6937,8 @@ impl App {
             .build();
         column.append(&goal);
 
-        column.append(&caption("Scripture readings"));
+        let readings_caption = caption("Scripture readings");
+        column.append(&readings_caption);
         let old_reading = gtk::Entry::builder()
             .text(found.ot_reading.as_deref().unwrap_or(""))
             .placeholder_text("Old Testament — Isaiah 9:1-7")
@@ -6807,6 +6949,31 @@ impl App {
             .placeholder_text("New Testament — Luke 1:26-38")
             .build();
         column.append(&new_reading);
+        {
+            let only_sermon: Vec<gtk::Widget> = vec![
+                length_caption.upcast(),
+                goal.clone().upcast(),
+                readings_caption.upcast(),
+                old_reading.clone().upcast(),
+                new_reading.clone().upcast(),
+            ];
+            let kind = kind.clone();
+            let show = move || {
+                let sermon = passage::read_form(&kind()).is_none();
+                for widget in &only_sermon {
+                    widget.set_visible(sermon);
+                }
+            };
+            show();
+            // The kind may be changed here, and what is asked changes with it.
+            if let Some(pick) = kind_box.first_child().and_downcast::<gtk::DropDown>() {
+                let show = show.clone();
+                pick.connect_selected_notify(move |_| show());
+            }
+            if let Some(typed) = kind_box.last_child().and_downcast::<gtk::Entry>() {
+                typed.connect_changed(move |_| show());
+            }
+        }
 
         column.append(&caption(if found.is_sermon() { "Preached" } else { "When and where" }));
         let dlg = adw::AlertDialog::new(
@@ -7541,11 +7708,40 @@ impl App {
             self.toasts.add_toast(adw::Toast::new(&format!("Could not print — {e}")));
             return;
         }
+        // On a Mac the Mac's own print panel is shown, not GTK's.
+        #[cfg(target_os = "macos")]
+        {
+            let title = self
+                .path
+                .borrow()
+                .as_ref()
+                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+                .unwrap_or_else(|| "Omaverse".to_string());
+            let me = self.clone();
+            // After this turn of the loop, so that the dialog that asked for
+            // the paper has gone before the panel, which waits, comes up.
+            glib::idle_add_local_once(move || match crate::macprint::print(&set, &title) {
+                Ok(true) => me.toasts.add_toast(adw::Toast::new("Sent to the printer")),
+                // Closing the panel is not a failure, and says nothing.
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("omaverse: could not print: {e}");
+                    me.toasts.add_toast(adw::Toast::new(&format!("Could not print — {e}")));
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.print_through_gtk(&set);
+    }
+
+    /// GTK's print dialog, which on Linux is the desktop's own.
+    #[cfg(not(target_os = "macos"))]
+    fn print_through_gtk(self: &Rc<Self>, set: &Path) {
         let dialog = gtk::PrintDialog::new();
         dialog.set_title("Print");
         dialog.set_modal(true);
         let me = self.clone();
-        dialog.print_file(Some(&self.window), None, &gio::File::for_path(&set), gio::Cancellable::NONE, move |done| {
+        dialog.print_file(Some(&self.window), None, &gio::File::for_path(set), gio::Cancellable::NONE, move |done| {
             match done {
                 Ok(()) => me.toasts.add_toast(adw::Toast::new("Sent to the printer")),
                 // Closing the dialog is not a failure, and says nothing.

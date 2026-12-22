@@ -19,7 +19,14 @@ harper-core = { version = "3.2.0", default-features = false, features = ["concur
 # TLS is the system's own, so nothing is built in C to make a connection.
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
 keyring = { version = "3", default-features = false, features = ["apple-native", "sync-secret-service", "crypto-rust"] }
+zip = { version = "8", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 2
 strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-pdf-kit = "0.3.2"

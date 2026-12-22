@@ -1,0 +1,1836 @@
+//! The Bible in English on the screen: a chapter or a day's reading set as a
+//! page to be read, with what belongs to a verse in a pane beside it.
+//!
+//! The page is for reading and is kept plain. Click a verse and the pane
+//! shows what there is on it: your notes, the translators' notes, where else
+//! to look, and its words in Hebrew or Greek. Drag over words and give them
+//! a colour.
+//!
+//! The page is a text view, as the other reader's is: a long chapter has to
+//! wrap and scroll as text does.
+
+use crate::bible::{self, Bible, Block, CrossRefs, Kind, Marks, Note, Passage, Span, Version, BOOKS};
+use crate::bibleplan::{self, Plan, Ready};
+use crate::source::Corpus;
+use gtk4 as gtk;
+use gtk4::glib;
+use gtk4::pango;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
+use serde::{Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// Something that has to be fetched before it can be shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fetch {
+    Version(Version),
+    CrossRefs,
+    Original(Corpus),
+}
+
+type OnFetch = RefCell<Option<Box<dyn Fn(Fetch)>>>;
+
+/// Where reading was left, and how the page was set.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Place {
+    version: String,
+    book: String,
+    chapter: u16,
+    #[serde(default = "default_size")]
+    size: i32,
+    /// A verse to a line, in place of paragraphs.
+    #[serde(default)]
+    by_line: bool,
+    #[serde(default = "yes")]
+    numbers: bool,
+    #[serde(default = "yes")]
+    cross: bool,
+    #[serde(default = "yes")]
+    pane: bool,
+}
+
+fn default_size() -> i32 {
+    14
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Place {
+    fn default() -> Place {
+        Place {
+            version: "bsb".into(),
+            book: "JHN".into(),
+            chapter: 1,
+            size: default_size(),
+            by_line: false,
+            numbers: true,
+            cross: true,
+            pane: true,
+        }
+    }
+}
+
+/// A word on the page: where it stands in the buffer and in the text.
+#[derive(Clone, Copy, Debug)]
+struct Word {
+    from: i32,
+    to: i32,
+    book: usize,
+    chapter: u16,
+    verse: u16,
+    word: u16,
+}
+
+impl Word {
+    fn at(&self) -> bible::At {
+        [self.chapter, self.verse, self.word]
+    }
+}
+
+/// The colours a stretch of words can be given, and how each is laid on.
+const COLOURS: [(&str, &str, &str); 5] = [
+    ("yellow", "Yellow", "rgba(250,204,21,0.42)"),
+    ("green", "Green", "rgba(74,200,120,0.38)"),
+    ("blue", "Blue", "rgba(96,165,250,0.40)"),
+    ("pink", "Pink", "rgba(244,114,182,0.38)"),
+    ("orange", "Orange", "rgba(251,146,60,0.42)"),
+];
+
+/// How many cross references are shown before the rest are asked for.
+const FIRST_REFS: usize = 8;
+
+pub struct BibleView {
+    pub root: gtk::Box,
+    inner: Rc<Inner>,
+}
+
+struct Inner {
+    library: RefCell<PathBuf>,
+    place: RefCell<Place>,
+    marks: RefCell<Marks>,
+    bible: RefCell<Option<Bible>>,
+    cross: RefCell<Option<CrossRefs>>,
+    /// A day's reading from the plan, shown in place of one chapter, and
+    /// what it is called.
+    reading: RefCell<Option<(Vec<Passage>, String)>>,
+    /// The plan, where there is one, and which of its tracks is being read.
+    plan: RefCell<Option<Plan>>,
+    track: Cell<Option<usize>>,
+    strip: gtk::Box,
+    words: RefCell<Vec<Word>>,
+    /// The verse in hand: book, chapter and verse.
+    chosen: Cell<Option<(usize, u16, u16)>>,
+    /// Where a cross reference was followed from, to go back to.
+    trail: RefCell<Vec<(usize, u16, u16)>>,
+    all_refs: Cell<bool>,
+    /// Set while the controls are being set rather than used.
+    setting: Cell<bool>,
+    last_width: Cell<i32>,
+
+    version_dd: gtk::DropDown,
+    book_dd: gtk::DropDown,
+    chapter_dd: gtk::DropDown,
+    go_to: gtk::Entry,
+    back: gtk::Button,
+    heading: gtk::Label,
+    pages: gtk::Stack,
+    missing: adw::StatusPage,
+    view: gtk::TextView,
+    scroll: gtk::ScrolledWindow,
+    pane: gtk::Box,
+    pane_scroll: gtk::ScrolledWindow,
+    by_line: gtk::ToggleButton,
+    numbers: gtk::ToggleButton,
+    cross_btn: gtk::ToggleButton,
+    pane_btn: gtk::ToggleButton,
+    done: gtk::Button,
+    size_css: gtk::CssProvider,
+    on_fetch: OnFetch,
+    on_moved: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+fn today() -> String {
+    glib::DateTime::now_local()
+        .ok()
+        .and_then(|now| now.format("%Y-%m-%d").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+fn caption(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("oma-group");
+    label.set_halign(gtk::Align::Start);
+    label.set_margin_top(14);
+    label
+}
+
+fn wrapped(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_xalign(0.0);
+    label.set_halign(gtk::Align::Fill);
+    // Without this a long note asks for the whole window's width.
+    label.set_max_width_chars(30);
+    label
+}
+
+impl BibleView {
+    pub fn new() -> BibleView {
+        // ---- controls ------------------------------------------------------
+        let versions: Vec<&str> = Version::all().iter().map(|v| v.short()).collect();
+        let version_dd = gtk::DropDown::from_strings(&versions);
+        version_dd.set_tooltip_text(Some("The translation"));
+        let books: Vec<&str> = BOOKS.iter().map(|b| b.2).collect();
+        let book_dd = gtk::DropDown::from_strings(&books);
+        book_dd.set_enable_search(true);
+        let chapter_dd = gtk::DropDown::from_strings(&[]);
+        let before = gtk::Button::from_icon_name("go-previous-symbolic");
+        before.set_tooltip_text(Some("The chapter before"));
+        let after = gtk::Button::from_icon_name("go-next-symbolic");
+        after.set_tooltip_text(Some("The chapter after"));
+        let go_to = gtk::Entry::builder().placeholder_text("Go to…  John 3:16").width_chars(16).build();
+        go_to.set_tooltip_text(Some("Type a book, chapter and verse, and press Enter (Ctrl+L)"));
+        let back = gtk::Button::with_label("‹ Back");
+        back.set_tooltip_text(Some("Back to where the reference was followed from"));
+        back.set_visible(false);
+        let done = gtk::Button::with_label("Reading done");
+        done.set_tooltip_text(Some("Mark this reading as read"));
+        done.add_css_class("suggested-action");
+        done.set_visible(false);
+
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bar.add_css_class("toolbar");
+        bar.append(&back);
+        bar.append(&version_dd);
+        bar.append(&book_dd);
+        bar.append(&before);
+        bar.append(&chapter_dd);
+        bar.append(&after);
+        bar.append(&go_to);
+        let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        gap.set_hexpand(true);
+        bar.append(&gap);
+        bar.append(&done);
+        let plan_btn = gtk::Button::with_label("Plan…");
+        plan_btn.set_tooltip_text(Some("Start a reading plan, or change the one you are on"));
+        bar.append(&plan_btn);
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        strip.set_margin_start(12);
+        strip.set_margin_end(12);
+        strip.set_margin_top(2);
+        strip.set_visible(false);
+        let strip_scroll =
+            gtk::ScrolledWindow::builder().vscrollbar_policy(gtk::PolicyType::Never).child(&strip).build();
+        let bar_scroll =
+            gtk::ScrolledWindow::builder().vscrollbar_policy(gtk::PolicyType::Never).child(&bar).build();
+
+        let heading = gtk::Label::new(None);
+        heading.add_css_class("oma-read-heading");
+        heading.set_halign(gtk::Align::Start);
+        heading.set_hexpand(true);
+        heading.set_ellipsize(pango::EllipsizeMode::End);
+
+        let swatches = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let mut colour_buttons = Vec::new();
+        for (key, name, _) in COLOURS {
+            let button = gtk::Button::new();
+            let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            dot.add_css_class("oma-swatch");
+            dot.add_css_class(&format!("oma-swatch-{key}"));
+            button.set_child(Some(&dot));
+            button.add_css_class("flat");
+            button.add_css_class("oma-swatch-button");
+            button.set_tooltip_text(Some(&format!(
+                "{name}: colour the words selected, or the verse in hand"
+            )));
+            swatches.append(&button);
+            colour_buttons.push((button, key));
+        }
+        let erase = gtk::Button::from_icon_name("edit-clear-symbolic");
+        erase.add_css_class("flat");
+        erase.set_tooltip_text(Some("Take the colour off the words selected, or the verse in hand"));
+        swatches.append(&erase);
+
+        let by_line = gtk::ToggleButton::with_label("Verse a line");
+        by_line.set_tooltip_text(Some("Begin each verse on a line of its own, in place of paragraphs"));
+        let numbers = gtk::ToggleButton::with_label("Numbers");
+        numbers.set_tooltip_text(Some("Show verse numbers and the marks of the translators' notes"));
+        let cross_btn = gtk::ToggleButton::with_label("References");
+        cross_btn.set_tooltip_text(Some("Show cross references for the verse in hand"));
+        let pane_btn = gtk::ToggleButton::with_label("Study");
+        pane_btn.set_tooltip_text(Some("The pane beside the text: notes, references and the original"));
+        let smaller = gtk::Button::with_label("A−");
+        smaller.set_tooltip_text(Some("Smaller text"));
+        let larger = gtk::Button::with_label("A+");
+        larger.set_tooltip_text(Some("Larger text"));
+
+        let second = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        second.set_margin_start(28);
+        second.set_margin_end(12);
+        second.set_margin_top(4);
+        second.set_margin_bottom(4);
+        let second_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        second_gap.set_hexpand(true);
+        second.append(&second_gap);
+        second.append(&swatches);
+        second.append(&by_line);
+        second.append(&numbers);
+        second.append(&cross_btn);
+        second.append(&pane_btn);
+        second.append(&smaller);
+        second.append(&larger);
+        let second_scroll =
+            gtk::ScrolledWindow::builder().vscrollbar_policy(gtk::PolicyType::Never).child(&second).build();
+
+        // ---- the page ------------------------------------------------------
+        let view = gtk::TextView::builder()
+            .editable(false)
+            .cursor_visible(false)
+            .wrap_mode(gtk::WrapMode::Word)
+            .left_margin(28)
+            .right_margin(28)
+            .top_margin(8)
+            .bottom_margin(48)
+            .pixels_below_lines(2)
+            .pixels_inside_wrap(3)
+            .build();
+        view.add_css_class("oma-bible");
+        let size_css = gtk::CssProvider::new();
+        #[allow(deprecated)]
+        view.style_context().add_provider(&size_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        let buffer = view.buffer();
+        buffer.create_tag(
+            Some("chapter"),
+            &[("weight", &700), ("scale", &1.45), ("pixels-above-lines", &22), ("pixels-below-lines", &10)],
+        );
+        buffer.create_tag(
+            Some("division"),
+            &[
+                ("weight", &700),
+                ("scale", &0.9),
+                ("justification", &gtk::Justification::Center),
+                ("pixels-above-lines", &16),
+            ],
+        );
+        buffer.create_tag(Some("heading"), &[("weight", &700), ("pixels-above-lines", &18), ("pixels-below-lines", &4)]);
+        buffer.create_tag(
+            Some("subheading"),
+            &[("weight", &700), ("style", &pango::Style::Italic), ("scale", &0.92), ("pixels-above-lines", &12)],
+        );
+        buffer.create_tag(
+            Some("parallel"),
+            &[("style", &pango::Style::Italic), ("scale", &0.8), ("foreground", &"#888888"), ("pixels-below-lines", &4)],
+        );
+        buffer.create_tag(Some("title"), &[("style", &pango::Style::Italic), ("pixels-below-lines", &6)]);
+        buffer.create_tag(Some("para"), &[("indent", &22), ("pixels-above-lines", &2)]);
+        buffer.create_tag(Some("flush"), &[("pixels-above-lines", &2)]);
+        for (name, margin) in [("q1", 26), ("q2", 52), ("q3", 78), ("l1", 26), ("l2", 52)] {
+            // A line of poetry that wraps is set further in than it began.
+            buffer.create_tag(Some(name), &[("left-margin", &(28 + margin + 26)), ("indent", &-26)]);
+        }
+        buffer.create_tag(Some("right"), &[("justification", &gtk::Justification::Right), ("style", &pango::Style::Italic)]);
+        buffer.create_tag(Some("centre"), &[("justification", &gtk::Justification::Center)]);
+        buffer.create_tag(Some("gap"), &[("scale", &0.45)]);
+        buffer.create_tag(Some("line"), &[("left-margin", &(28 + 30)), ("indent", &-30), ("pixels-above-lines", &3)]);
+        buffer.create_tag(Some("number"), &[("scale", &0.62), ("rise", &(5 * pango::SCALE)), ("foreground", &"#8a8a8a")]);
+        buffer.create_tag(Some("mark"), &[("scale", &0.7), ("rise", &(4 * pango::SCALE)), ("foreground", &"#8a8a8a")]);
+        buffer.create_tag(Some("mine"), &[("scale", &0.7), ("rise", &(4 * pango::SCALE)), ("foreground", &"#3584e4")]);
+        buffer.create_tag(Some("italic"), &[("style", &pango::Style::Italic)]);
+        buffer.create_tag(Some("jesus"), &[("foreground", &"#b5403a")]);
+        buffer.create_tag(Some("lord"), &[("variant", &pango::Variant::SmallCaps)]);
+        buffer.create_tag(Some("credit"), &[("scale", &0.72), ("foreground", &"#8a8a8a"), ("pixels-above-lines", &30)]);
+        for (key, _, colour) in COLOURS {
+            buffer.create_tag(Some(&format!("hl-{key}")), &[("background", &colour)]);
+        }
+        buffer.create_tag(Some("chosen"), &[("underline", &pango::Underline::Single), ("underline-rgba", &gtk::gdk::RGBA::new(0.4, 0.55, 1.0, 0.8))]);
+
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&view)
+            .build();
+
+        let pane = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        pane.set_margin_start(16);
+        pane.set_margin_end(16);
+        pane.set_margin_top(10);
+        pane.set_margin_bottom(24);
+        let pane_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .width_request(340)
+            .hexpand(false)
+            .propagate_natural_width(false)
+            .child(&pane)
+            .build();
+        pane_scroll.add_css_class("oma-bible-pane");
+
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        body.append(&scroll);
+        body.append(&pane_scroll);
+
+        let missing = adw::StatusPage::builder().icon_name("folder-download-symbolic").build();
+        let fetch = gtk::Button::with_label("Fetch it");
+        fetch.add_css_class("suggested-action");
+        fetch.add_css_class("pill");
+        fetch.set_halign(gtk::Align::Center);
+        missing.set_child(Some(&fetch));
+
+        let pages = gtk::Stack::new();
+        pages.add_named(&body, Some("page"));
+        pages.add_named(&missing, Some("missing"));
+        pages.set_vexpand(true);
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&bar_scroll);
+        root.append(&strip_scroll);
+        root.append(&second_scroll);
+        root.append(&pages);
+
+        let inner = Rc::new(Inner {
+            library: RefCell::new(PathBuf::new()),
+            place: RefCell::new(Place::default()),
+            marks: RefCell::new(Marks::default()),
+            bible: RefCell::new(None),
+            cross: RefCell::new(None),
+            reading: RefCell::new(None),
+            plan: RefCell::new(None),
+            track: Cell::new(None),
+            strip,
+            words: RefCell::new(Vec::new()),
+            chosen: Cell::new(None),
+            trail: RefCell::new(Vec::new()),
+            all_refs: Cell::new(false),
+            setting: Cell::new(false),
+            last_width: Cell::new(0),
+            version_dd,
+            book_dd,
+            chapter_dd,
+            go_to,
+            back,
+            heading,
+            pages,
+            missing,
+            view,
+            scroll,
+            pane,
+            pane_scroll,
+            by_line,
+            numbers,
+            cross_btn,
+            pane_btn,
+            done,
+            size_css,
+            on_fetch: RefCell::new(None),
+            on_moved: RefCell::new(None),
+        });
+
+        // ---- what the controls do -----------------------------------------
+        {
+            let me = inner.clone();
+            inner.version_dd.connect_selected_notify(move |dd| {
+                if me.setting.get() {
+                    return;
+                }
+                let version = Version::all()[(dd.selected() as usize).min(2)];
+                me.place.borrow_mut().version = version.key().to_string();
+                *me.bible.borrow_mut() = None;
+                me.load(true);
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.book_dd.connect_selected_notify(move |dd| {
+                if me.setting.get() {
+                    return;
+                }
+                me.go(dd.selected() as usize, 1, None);
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.chapter_dd.connect_selected_notify(move |dd| {
+                if me.setting.get() {
+                    return;
+                }
+                let book = me.book();
+                me.go(book, dd.selected() as u16 + 1, None);
+            });
+        }
+        for (button, by) in [(&before, -1i32), (&after, 1)] {
+            let me = inner.clone();
+            button.connect_clicked(move |_| me.step(by));
+        }
+        {
+            let me = inner.clone();
+            inner.go_to.connect_activate(move |entry| match bible::parse_passage(&entry.text()) {
+                Some(passage) => {
+                    entry.remove_css_class("error");
+                    entry.set_text("");
+                    let verse = (!passage.whole_chapters()).then_some(passage.from.1);
+                    me.go(passage.book, passage.from.0, verse);
+                    me.view.grab_focus();
+                }
+                None => entry.add_css_class("error"),
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.back.connect_clicked(move |_| {
+                let last = me.trail.borrow_mut().pop();
+                if let Some((book, chapter, verse)) = last {
+                    me.show_chapter(book, chapter, Some(verse));
+                }
+                me.back.set_visible(!me.trail.borrow().is_empty());
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.done.connect_clicked(move |_| me.reading_done());
+        }
+        {
+            let me = inner.clone();
+            plan_btn.connect_clicked(move |_| me.plan_dialog());
+        }
+        {
+            let me = inner.clone();
+            fetch.connect_clicked(move |_| {
+                let version = me.version();
+                me.ask(Fetch::Version(version));
+            });
+        }
+        for (button, key) in colour_buttons {
+            let me = inner.clone();
+            button.connect_clicked(move |_| me.colour(Some(key)));
+        }
+        {
+            let me = inner.clone();
+            erase.connect_clicked(move |_| me.colour(None));
+        }
+        {
+            let me = inner.clone();
+            inner.by_line.connect_toggled(move |b| {
+                if !me.setting.get() {
+                    me.place.borrow_mut().by_line = b.is_active();
+                    me.render(false);
+                }
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.numbers.connect_toggled(move |b| {
+                if !me.setting.get() {
+                    me.place.borrow_mut().numbers = b.is_active();
+                    me.render(false);
+                }
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.cross_btn.connect_toggled(move |b| {
+                if !me.setting.get() {
+                    me.place.borrow_mut().cross = b.is_active();
+                    me.fill_pane();
+                }
+            });
+        }
+        {
+            let me = inner.clone();
+            inner.pane_btn.connect_toggled(move |b| {
+                if !me.setting.get() {
+                    me.place.borrow_mut().pane = b.is_active();
+                    me.pane_scroll.set_visible(b.is_active());
+                }
+            });
+        }
+        for (button, by) in [(&smaller, -1), (&larger, 1)] {
+            let me = inner.clone();
+            button.connect_clicked(move |_| {
+                let size = (me.place.borrow().size + by).clamp(9, 32);
+                me.place.borrow_mut().size = size;
+                me.set_size();
+            });
+        }
+        {
+            // A click on a verse takes it in hand. A drag selects words, and
+            // is left alone.
+            let click = gtk::GestureClick::new();
+            click.set_button(1);
+            let me = inner.clone();
+            click.connect_released(move |_, presses, x, y| {
+                if presses != 1 || me.view.buffer().has_selection() {
+                    return;
+                }
+                let (bx, by) = me.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+                let Some(iter) = me.view.iter_at_location(bx, by) else { return };
+                let offset = iter.offset();
+                let found = {
+                    let words = me.words.borrow();
+                    words
+                        .iter()
+                        .rev()
+                        .find(|w| w.from <= offset)
+                        .or(words.first())
+                        .map(|w| (w.book, w.chapter, w.verse))
+                };
+                if let Some((book, chapter, verse)) = found {
+                    me.choose(Some((book, chapter, verse.max(1))));
+                }
+            });
+            inner.view.add_controller(click);
+        }
+        {
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let me = inner.clone();
+            keys.connect_key_pressed(move |_, key, _, state| {
+                let ctrl = state.intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::META_MASK);
+                if ctrl && key == gtk::gdk::Key::l {
+                    me.go_to.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+                if me.go_to.has_focus() || me.go_to.first_child().is_some_and(|c| c.has_focus()) {
+                    return glib::Propagation::Proceed;
+                }
+                let alt = state.contains(gtk::gdk::ModifierType::ALT_MASK);
+                match key {
+                    gtk::gdk::Key::Left if alt => me.step(-1),
+                    gtk::gdk::Key::Right if alt => me.step(1),
+                    _ => return glib::Propagation::Proceed,
+                }
+                glib::Propagation::Stop
+            });
+            root.add_controller(keys);
+        }
+        {
+            // The words are kept to a width that reads well, in the middle
+            // of whatever room there is.
+            let me = inner.clone();
+            inner.scroll.add_tick_callback(move |scroll, _| {
+                let width = scroll.width();
+                if width != me.last_width.get() {
+                    me.last_width.set(width);
+                    me.set_margins();
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+        BibleView { root, inner }
+    }
+
+    /// Read from this Library: the place, the notes and the colours are kept
+    /// in it.
+    pub fn set_library(&self, library: &Path) {
+        self.save();
+        *self.inner.library.borrow_mut() = library.to_path_buf();
+        *self.inner.marks.borrow_mut() = Marks::load(library);
+        *self.inner.plan.borrow_mut() = Plan::load(library);
+        self.inner.track.set(None);
+        *self.inner.reading.borrow_mut() = None;
+        let place = std::fs::read_to_string(crate::reading::folder(library).join("bible.toml"))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
+        *self.inner.place.borrow_mut() = place;
+    }
+
+    /// Show the page where reading was left.
+    pub fn show(&self) {
+        self.inner.load(false);
+    }
+
+    /// Show again what was showing, after something has been fetched.
+    pub fn refresh(&self) {
+        if self.inner.bible.borrow().is_none() {
+            self.inner.load(false);
+        } else {
+            *self.inner.cross.borrow_mut() = None;
+            self.inner.fill_pane();
+        }
+    }
+
+    /// Write out where reading is and how the page is set.
+    pub fn save(&self) {
+        self.inner.save_place();
+    }
+
+    /// What is showing, for the window's title.
+    pub fn title(&self) -> String {
+        self.inner.heading.text().to_string()
+    }
+
+    pub fn connect_fetch(&self, f: impl Fn(Fetch) + 'static) {
+        *self.inner.on_fetch.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn connect_moved(&self, f: impl Fn() + 'static) {
+        *self.inner.on_moved.borrow_mut() = Some(Box::new(f));
+    }
+}
+
+impl Inner {
+    fn version(&self) -> Version {
+        Version::from_key(&self.place.borrow().version).unwrap_or(Version::Bsb)
+    }
+
+    fn book(&self) -> usize {
+        let code = self.place.borrow().book.clone();
+        BOOKS.iter().position(|b| b.0 == code).unwrap_or(0)
+    }
+
+    fn ask(&self, what: Fetch) {
+        if let Some(f) = self.on_fetch.borrow().as_ref() {
+            f(what);
+        }
+    }
+
+    fn save_place(&self) {
+        let library = self.library.borrow().clone();
+        if library.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(text) = toml::to_string(&*self.place.borrow()) {
+            let folder = crate::reading::folder(&library);
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = crate::atomic_write(&folder.join("bible.toml"), text.as_bytes());
+        }
+    }
+
+    fn save_marks(&self) {
+        let library = self.library.borrow().clone();
+        if library.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(e) = self.marks.borrow().save(&library) {
+            eprintln!("omaverse: could not save the notes and colours: {e}");
+        }
+    }
+
+    fn set_size(&self) {
+        let size = self.place.borrow().size;
+        self.size_css.load_from_string(&format!("textview.oma-bible {{ font-size: {size}pt; }}"));
+        self.set_margins();
+    }
+
+    fn set_margins(&self) {
+        // About seventy characters to the line, however large they are.
+        let size = self.place.borrow().size;
+        let widest = size * 46;
+        let width = self.scroll.width();
+        let margin = ((width - widest) / 2).max(28);
+        self.view.set_left_margin(margin);
+        self.view.set_right_margin(margin);
+        let buffer = self.view.buffer();
+        let table = buffer.tag_table();
+        for (name, extra, hang) in
+            [("q1", 26, 26), ("q2", 52, 26), ("q3", 78, 26), ("l1", 26, 26), ("l2", 52, 26), ("line", 0, 30)]
+        {
+            if let Some(tag) = table.lookup(name) {
+                tag.set_left_margin(margin + extra + hang);
+            }
+        }
+    }
+
+    /// Go to a chapter, and to a verse of it, leaving the plan's reading if
+    /// that was showing.
+    fn go(self: &Rc<Self>, book: usize, chapter: u16, verse: Option<u16>) {
+        *self.reading.borrow_mut() = None;
+        self.trail.borrow_mut().clear();
+        self.back.set_visible(false);
+        self.show_chapter(book, chapter, verse);
+    }
+
+    fn show_chapter(self: &Rc<Self>, book: usize, chapter: u16, verse: Option<u16>) {
+        *self.reading.borrow_mut() = None;
+        self.track.set(None);
+        {
+            let mut place = self.place.borrow_mut();
+            place.book = BOOKS[book.min(65)].0.to_string();
+            place.chapter = chapter.clamp(1, bible::chapters_in(book).max(1));
+        }
+        self.chosen.set(verse.map(|v| (book, chapter, v)));
+        self.load(verse.is_none());
+        self.save_place();
+    }
+
+    fn step(self: &Rc<Self>, by: i32) {
+        let (mut book, chapter) = (self.book(), self.place.borrow().chapter);
+        let mut chapter = i32::from(chapter) + by;
+        if chapter < 1 {
+            if book == 0 {
+                return;
+            }
+            book -= 1;
+            chapter = i32::from(bible::chapters_in(book));
+        } else if chapter > i32::from(bible::chapters_in(book)) {
+            if book + 1 >= BOOKS.len() {
+                return;
+            }
+            book += 1;
+            chapter = 1;
+        }
+        self.go(book, chapter as u16, None);
+    }
+
+    /// Follow a cross reference, remembering where from.
+    fn follow(self: &Rc<Self>, to: Passage) {
+        let from = self.chosen.get().unwrap_or((self.book(), self.place.borrow().chapter, 1));
+        self.trail.borrow_mut().push(from);
+        self.back.set_visible(true);
+        self.show_chapter(to.book, to.from.0, Some(to.from.1));
+    }
+
+    /// Set the controls to the place, read the translation if it has not
+    /// been, and show the page.
+    fn load(self: &Rc<Self>, to_top: bool) {
+        let version = self.version();
+        let book = self.book();
+        let chapter = self.place.borrow().chapter;
+        self.setting.set(true);
+        let at = Version::all().iter().position(|v| *v == version).unwrap_or(0);
+        self.version_dd.set_selected(at as u32);
+        self.book_dd.set_selected(book as u32);
+        let chapters: Vec<String> = (1..=bible::chapters_in(book)).map(|c| c.to_string()).collect();
+        let chapters: Vec<&str> = chapters.iter().map(String::as_str).collect();
+        self.chapter_dd.set_model(Some(&gtk::StringList::new(&chapters)));
+        self.chapter_dd.set_selected(u32::from(chapter.saturating_sub(1)));
+        {
+            let place = self.place.borrow();
+            self.by_line.set_active(place.by_line);
+            self.numbers.set_active(place.numbers);
+            self.cross_btn.set_active(place.cross);
+            self.pane_btn.set_active(place.pane);
+            self.pane_scroll.set_visible(place.pane);
+        }
+        self.setting.set(false);
+        self.set_size();
+
+        if self.bible.borrow().as_ref().is_none_or(|b| b.version != version) {
+            *self.bible.borrow_mut() = Bible::load(version);
+        }
+        if self.bible.borrow().is_none() {
+            self.missing.set_title(&format!("The {} is not on this machine", version.label()));
+            self.missing.set_description(Some(&format!(
+                "It is fetched once, about 3 MB, and read from this machine after that.\n{}",
+                version.credit()
+            )));
+            self.pages.set_visible_child_name("missing");
+            self.heading.set_text(version.label());
+            self.done.set_visible(false);
+            self.fill_strip();
+            self.moved();
+            return;
+        }
+        self.pages.set_visible_child_name("page");
+        self.render(to_top);
+        self.moved();
+    }
+
+    fn moved(&self) {
+        if let Some(f) = self.on_moved.borrow().as_ref() {
+            f();
+        }
+    }
+
+    /// What is on the page: the plan's reading, or the chapter of the place.
+    fn sections(&self) -> Vec<Passage> {
+        match self.reading.borrow().as_ref() {
+            Some((passages, _)) => passages.clone(),
+            None => vec![Passage::chapter(self.book(), self.place.borrow().chapter)],
+        }
+    }
+
+    /// Set the page again from the text.
+    fn render(self: &Rc<Self>, to_top: bool) {
+        let bible = self.bible.borrow();
+        let Some(bible) = bible.as_ref() else { return };
+        let sections = self.sections();
+        let (by_line, numbers) = {
+            let place = self.place.borrow();
+            (place.by_line, place.numbers)
+        };
+        let buffer = self.view.buffer();
+        buffer.set_text("");
+        let mut words = Vec::new();
+        {
+            let marks = self.marks.borrow();
+            let mut page = Page { buffer: &buffer, words: &mut words, marks: &marks, numbers, by_line };
+            for passage in &sections {
+                for chapter in passage.from.0..=passage.to.0 {
+                    page.chapter(bible.chapter(passage.book, chapter), passage, chapter);
+                }
+            }
+            let mut end = buffer.end_iter();
+            buffer.insert_with_tags_by_name(&mut end, bible.version.credit(), &["credit"]);
+        }
+        *self.words.borrow_mut() = words;
+        let heading = match self.reading.borrow().as_ref() {
+            Some((passages, name)) => format!("{name} — {}", bible::labels(passages)),
+            None => sections[0].label(),
+        };
+        self.heading.set_text(&heading);
+        self.done.set_visible(self.track.get().is_some());
+        self.fill_strip();
+        self.paint_marks();
+        self.paint_chosen();
+        self.fill_pane();
+        if to_top {
+            let scroll = self.scroll.clone();
+            glib::idle_add_local_once(move || scroll.vadjustment().set_value(0.0));
+        } else if let Some((book, chapter, verse)) = self.chosen.get() {
+            let first = self
+                .words
+                .borrow()
+                .iter()
+                .find(|w| w.book == book && w.chapter == chapter && w.verse == verse)
+                .map(|w| w.from);
+            if let Some(offset) = first {
+                let mark = buffer.create_mark(None, &buffer.iter_at_offset(offset), true);
+                let view = self.view.clone();
+                glib::idle_add_local_once(move || {
+                    view.scroll_to_mark(&mark, 0.0, true, 0.0, 0.25);
+                    view.buffer().delete_mark(&mark);
+                });
+            }
+        }
+    }
+
+    /// Lay the colours on the words.
+    fn paint_marks(&self) {
+        let buffer = self.view.buffer();
+        let (start, end) = buffer.bounds();
+        for (key, _, _) in COLOURS {
+            buffer.remove_tag_by_name(&format!("hl-{key}"), &start, &end);
+        }
+        let version = self.version().key();
+        let words = self.words.borrow();
+        for h in &self.marks.borrow().highlight {
+            let Some(book) = BOOKS.iter().position(|b| b.0 == h.book) else { continue };
+            let same = h.version == version;
+            // In another translation the words are other words: the verses
+            // the colour touched are coloured whole.
+            let within = |w: &&Word| {
+                w.book == book
+                    && match same {
+                        true => w.at() >= h.from && w.at() <= h.to,
+                        false => [w.chapter, w.verse] >= [h.from[0], h.from[1]] && [w.chapter, w.verse] <= [h.to[0], h.to[1]],
+                    }
+            };
+            let (Some(first), Some(last)) = (words.iter().find(within), words.iter().rev().find(within)) else {
+                continue;
+            };
+            buffer.apply_tag_by_name(
+                &format!("hl-{}", h.colour),
+                &buffer.iter_at_offset(first.from),
+                &buffer.iter_at_offset(last.to),
+            );
+        }
+    }
+
+    fn paint_chosen(&self) {
+        let buffer = self.view.buffer();
+        let (start, end) = buffer.bounds();
+        buffer.remove_tag_by_name("chosen", &start, &end);
+        let Some((book, chapter, verse)) = self.chosen.get() else { return };
+        let words = self.words.borrow();
+        let within = |w: &&Word| w.book == book && w.chapter == chapter && w.verse == verse;
+        if let (Some(first), Some(last)) = (words.iter().find(within), words.iter().rev().find(within)) {
+            buffer.apply_tag_by_name("chosen", &buffer.iter_at_offset(first.from), &buffer.iter_at_offset(last.to));
+        }
+    }
+
+    fn choose(self: &Rc<Self>, verse: Option<(usize, u16, u16)>) {
+        self.chosen.set(verse);
+        self.all_refs.set(false);
+        self.paint_chosen();
+        self.fill_pane();
+    }
+
+    /// The words selected, as places in the list of words: the first and the
+    /// last. With nothing selected, the words of the verse in hand.
+    fn stretch(&self) -> Option<(usize, usize)> {
+        let words = self.words.borrow();
+        let buffer = self.view.buffer();
+        if let Some((start, end)) = buffer.selection_bounds() {
+            let (start, end) = (start.offset(), end.offset());
+            let first = words.iter().position(|w| w.to > start)?;
+            let last = words.iter().rposition(|w| w.from < end)?;
+            return (first <= last && words[first].book == words[last].book).then_some((first, last));
+        }
+        let (book, chapter, verse) = self.chosen.get()?;
+        let within = |w: &Word| w.book == book && w.chapter == chapter && w.verse == verse;
+        Some((words.iter().position(within)?, words.iter().rposition(within)?))
+    }
+
+    /// Give the words selected a colour, or with none take theirs away.
+    fn colour(self: &Rc<Self>, colour: Option<&str>) {
+        let Some((first, last)) = self.stretch() else { return };
+        {
+            let words = self.words.borrow();
+            let book = words[first].book;
+            let before = first.checked_sub(1).map(|i| words[i]).filter(|w| w.book == book).map(|w| w.at());
+            let after = words.get(last + 1).filter(|w| w.book == book).map(|w| w.at());
+            let version = self.version().key();
+            let mut marks = self.marks.borrow_mut();
+            let (from, to) = (words[first].at(), words[last].at());
+            match colour {
+                Some(colour) => marks.colour(version, BOOKS[book].0, from, to, before, after, colour),
+                None => marks.clear(version, BOOKS[book].0, from, to, before, after),
+            }
+        }
+        self.save_marks();
+        let buffer = self.view.buffer();
+        let at = buffer.iter_at_mark(&buffer.get_insert());
+        buffer.select_range(&at, &at);
+        self.paint_marks();
+    }
+
+    /// The verses a note would be written against: those the selection
+    /// touches, or the verse in hand.
+    fn note_target(&self) -> Option<Passage> {
+        let (first, last) = self.stretch()?;
+        let words = self.words.borrow();
+        let (a, b) = (words[first], words[last]);
+        Some(Passage { book: a.book, from: (a.chapter, a.verse.max(1)), to: (b.chapter, b.verse.max(1)) })
+    }
+
+    /// Write a note, or change one that is there.
+    fn edit_note(self: &Rc<Self>, existing: Option<usize>) {
+        let at = match existing {
+            Some(i) => self.marks.borrow().note.get(i).map(|n| n.at.clone()),
+            None => self.note_target().map(|p| p.label()),
+        };
+        let Some(at) = at else { return };
+        let dialog = adw::AlertDialog::new(Some(&format!("Note on {at}")), None);
+        let text = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(8)
+            .bottom_margin(8)
+            .left_margin(8)
+            .right_margin(8)
+            .build();
+        if let Some(i) = existing {
+            if let Some(note) = self.marks.borrow().note.get(i) {
+                text.buffer().set_text(&note.text);
+            }
+        }
+        let frame = gtk::ScrolledWindow::builder().min_content_height(150).min_content_width(360).child(&text).build();
+        frame.add_css_class("card");
+        dialog.set_extra_child(Some(&frame));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("save", "Save");
+        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+        let me = self.clone();
+        let typed = text.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response != "save" {
+                return;
+            }
+            let buffer = typed.buffer();
+            let (start, end) = buffer.bounds();
+            let written = buffer.text(&start, &end, false).trim().to_string();
+            {
+                let mut marks = me.marks.borrow_mut();
+                match existing {
+                    Some(i) if written.is_empty() => {
+                        if i < marks.note.len() {
+                            marks.note.remove(i);
+                        }
+                    }
+                    Some(i) => {
+                        if let Some(note) = marks.note.get_mut(i) {
+                            note.text = written;
+                        }
+                    }
+                    None if written.is_empty() => {}
+                    None => marks.note.push(Note { at: at.clone(), text: written, written: today() }),
+                }
+            }
+            me.save_marks();
+            me.render(false);
+        });
+        dialog.present(Some(&self.view));
+        text.grab_focus();
+    }
+
+    /// Fill the pane with what there is on the verse in hand.
+    fn fill_pane(self: &Rc<Self>) {
+        while let Some(child) = self.pane.first_child() {
+            self.pane.remove(&child);
+        }
+        let Some((book, chapter, verse)) = self.chosen.get() else {
+            let hint = wrapped(
+                "Click a verse for your notes on it, the translators' notes, where else to look, and its \
+                 words in the original.\n\nDrag over words and choose a colour above to mark them.",
+            );
+            hint.add_css_class("dim-label");
+            hint.set_margin_top(12);
+            self.pane.append(&hint);
+            return;
+        };
+        let at = Passage::verse(book, chapter, verse);
+        let title = gtk::Label::new(Some(&at.label()));
+        title.add_css_class("title-3");
+        title.set_halign(gtk::Align::Start);
+        self.pane.append(&title);
+
+        // ---- your notes ----------------------------------------------------
+        self.pane.append(&caption("Notes"));
+        let mine = self.marks.borrow().notes_on(book, chapter, verse);
+        for i in mine {
+            let Some(note) = self.marks.borrow().note.get(i).cloned() else { continue };
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            card.add_css_class("oma-bible-note");
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let whence = gtk::Label::new(Some(&match note.written.is_empty() {
+                true => note.at.clone(),
+                false => format!("{} · {}", note.at, note.written),
+            }));
+            whence.add_css_class("dim-label");
+            whence.add_css_class("caption");
+            whence.set_halign(gtk::Align::Start);
+            whence.set_hexpand(true);
+            whence.set_ellipsize(pango::EllipsizeMode::End);
+            head.append(&whence);
+            let edit = gtk::Button::from_icon_name("document-edit-symbolic");
+            edit.add_css_class("flat");
+            edit.set_tooltip_text(Some("Change this note"));
+            let me = self.clone();
+            edit.connect_clicked(move |_| me.edit_note(Some(i)));
+            head.append(&edit);
+            let remove = gtk::Button::from_icon_name("user-trash-symbolic");
+            remove.add_css_class("flat");
+            remove.set_tooltip_text(Some("Delete this note"));
+            let me = self.clone();
+            remove.connect_clicked(move |_| me.remove_note(i));
+            head.append(&remove);
+            card.append(&head);
+            let body = wrapped(&note.text);
+            body.set_selectable(true);
+            card.append(&body);
+            self.pane.append(&card);
+        }
+        let add = gtk::Button::with_label("Write a note…");
+        add.set_halign(gtk::Align::Start);
+        add.set_margin_top(4);
+        add.set_tooltip_text(Some("On this verse, or on the verses selected"));
+        let me = self.clone();
+        add.connect_clicked(move |_| me.edit_note(None));
+        self.pane.append(&add);
+
+        // ---- the translators' notes -----------------------------------------
+        let theirs = self.bible.borrow().as_ref().map(|b| b.notes(book, chapter, verse)).unwrap_or_default();
+        if !theirs.is_empty() {
+            self.pane.append(&caption("Translators' notes"));
+            for note in theirs {
+                self.pane.append(&wrapped(&note));
+            }
+        }
+
+        // ---- where else to look ---------------------------------------------
+        if self.place.borrow().cross {
+            self.pane.append(&caption("Cross references"));
+            if self.cross.borrow().is_none() {
+                *self.cross.borrow_mut() = CrossRefs::load();
+            }
+            match self.cross.borrow().as_ref() {
+                None => {
+                    let fetch = gtk::Button::with_label("Fetch the cross references (2 MB)");
+                    fetch.set_halign(gtk::Align::Start);
+                    let me = self.clone();
+                    fetch.connect_clicked(move |_| me.ask(Fetch::CrossRefs));
+                    self.pane.append(&fetch);
+                }
+                Some(cross) => {
+                    let found = cross.of(book, chapter, verse);
+                    if found.is_empty() {
+                        let none = gtk::Label::new(Some("None for this verse"));
+                        none.add_css_class("dim-label");
+                        none.set_halign(gtk::Align::Start);
+                        self.pane.append(&none);
+                    }
+                    let shown = if self.all_refs.get() { found.len() } else { found.len().min(FIRST_REFS) };
+                    for (to, _) in &found[..shown] {
+                        let row = gtk::Button::new();
+                        row.add_css_class("flat");
+                        row.add_css_class("oma-bible-ref");
+                        let inside = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                        let name = gtk::Label::new(Some(&to.label()));
+                        name.add_css_class("heading");
+                        name.set_halign(gtk::Align::Start);
+                        inside.append(&name);
+                        let said = self
+                            .bible
+                            .borrow()
+                            .as_ref()
+                            .map(|b| b.verse(to.book, to.from.0, to.from.1))
+                            .unwrap_or_default();
+                        let said = wrapped(&said);
+                        said.set_lines(3);
+                        said.set_ellipsize(pango::EllipsizeMode::End);
+                        said.add_css_class("oma-bible-said");
+                        inside.append(&said);
+                        row.set_child(Some(&inside));
+                        let (me, to) = (self.clone(), *to);
+                        row.connect_clicked(move |_| me.follow(to));
+                        self.pane.append(&row);
+                    }
+                    if shown < found.len() {
+                        let more = gtk::Button::with_label(&format!("Show all {}", found.len()));
+                        more.add_css_class("flat");
+                        more.set_halign(gtk::Align::Start);
+                        let me = self.clone();
+                        more.connect_clicked(move |_| {
+                            me.all_refs.set(true);
+                            me.fill_pane();
+                        });
+                        self.pane.append(&more);
+                    }
+                    let credit = wrapped(bible::CROSS_CREDIT);
+                    credit.add_css_class("dim-label");
+                    credit.add_css_class("caption");
+                    self.pane.append(&credit);
+                }
+            }
+        }
+
+        // ---- the original ---------------------------------------------------
+        let corpus = if book < bible::MATTHEW { Corpus::Hebrew } else { Corpus::GreekNt };
+        self.pane.append(&caption(if book < bible::MATTHEW { "Hebrew" } else { "Greek" }));
+        if !corpus.missing().is_empty() {
+            let fetch = gtk::Button::with_label(&format!("Fetch the {}", corpus.label()));
+            fetch.set_halign(gtk::Align::Start);
+            let me = self.clone();
+            fetch.connect_clicked(move |_| me.ask(Fetch::Original(corpus)));
+            self.pane.append(&fetch);
+            return;
+        }
+        match corpus.read(&format!("{} {chapter}:{verse}", BOOKS[book].2)) {
+            Ok(words) if !words.is_empty() => {
+                let grid = gtk::Grid::builder().column_spacing(12).row_spacing(6).build();
+                for (row, word) in words.iter().enumerate() {
+                    let original = gtk::Label::new(Some(&word.text));
+                    original.add_css_class("oma-bible-original");
+                    original.set_halign(if book < bible::MATTHEW { gtk::Align::End } else { gtk::Align::Start });
+                    original.set_valign(gtk::Align::Start);
+                    original.set_selectable(true);
+                    grid.attach(&original, 0, row as i32, 1, 1);
+                    let about = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                    about.set_hexpand(true);
+                    about.append(&wrapped(&word.gloss));
+                    let parse = wrapped(&match word.lemma.is_empty() {
+                        true => word.parse.clone(),
+                        false => format!("{} · {}", word.lemma, word.parse),
+                    });
+                    parse.add_css_class("dim-label");
+                    parse.add_css_class("caption");
+                    about.append(&parse);
+                    grid.attach(&about, 1, row as i32, 1, 1);
+                }
+                self.pane.append(&grid);
+                let credit = wrapped(crate::source::CREDIT);
+                credit.add_css_class("dim-label");
+                credit.add_css_class("caption");
+                credit.set_margin_top(8);
+                self.pane.append(&credit);
+            }
+            Ok(_) => {
+                let none = gtk::Label::new(Some("This verse is not in the text"));
+                none.add_css_class("dim-label");
+                none.set_halign(gtk::Align::Start);
+                self.pane.append(&none);
+            }
+            Err(why) => {
+                let none = wrapped(&why);
+                none.add_css_class("dim-label");
+                self.pane.append(&none);
+            }
+        }
+    }
+
+    fn remove_note(self: &Rc<Self>, i: usize) {
+        {
+            let mut marks = self.marks.borrow_mut();
+            if i < marks.note.len() {
+                marks.note.remove(i);
+            }
+        }
+        self.save_marks();
+        self.render(false);
+    }
+
+    // ---- the plan ----------------------------------------------------------
+
+    fn save_plan(&self) {
+        let library = self.library.borrow().clone();
+        if library.as_os_str().is_empty() {
+            return;
+        }
+        match self.plan.borrow().as_ref() {
+            Some(plan) => {
+                if let Err(e) = plan.save(&library) {
+                    eprintln!("omaverse: could not save the reading plan: {e}");
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(Plan::file(&library));
+            }
+        }
+    }
+
+    /// Set out the day's readings above the page.
+    fn fill_strip(self: &Rc<Self>) {
+        while let Some(child) = self.strip.first_child() {
+            self.strip.remove(&child);
+        }
+        let plan = self.plan.borrow();
+        let Some(plan) = plan.as_ref() else {
+            self.strip.set_visible(false);
+            return;
+        };
+        self.strip.set_visible(true);
+        let mut standing = plan.standing();
+        if !plan.done() && plan.finished.last().is_some_and(|d| *d == today()) && plan.read.is_empty() {
+            standing.push_str(" · today's is read, and next is");
+        }
+        let label = gtk::Label::new(Some(&standing));
+        label.add_css_class("dim-label");
+        self.strip.append(&label);
+        for (i, track, reading, read) in plan.today() {
+            let button = gtk::Button::with_label(&match read {
+                true => format!("✓ {reading}"),
+                false => reading.to_string(),
+            });
+            button.set_tooltip_text(Some(&match read {
+                true => format!("{}: read. Click to read it again", track.name),
+                false => format!("{}: click to read it", track.name),
+            }));
+            if self.track.get() == Some(i) {
+                button.add_css_class("suggested-action");
+            } else if read {
+                button.add_css_class("flat");
+            }
+            let me = self.clone();
+            button.connect_clicked(move |_| me.open_track(i));
+            self.strip.append(&button);
+        }
+    }
+
+    /// Put a track's reading for the day on the page.
+    fn open_track(self: &Rc<Self>, track: usize) {
+        let found = self.plan.borrow().as_ref().and_then(|plan| {
+            let (_, t, reading, _) = plan.today().into_iter().find(|(i, ..)| *i == track)?;
+            Some((bible::parse_passages(reading)?, t.name.clone()))
+        });
+        let Some((passages, name)) = found else { return };
+        if let Some(first) = passages.first() {
+            let mut place = self.place.borrow_mut();
+            place.book = BOOKS[first.book].0.to_string();
+            place.chapter = first.from.0;
+        }
+        *self.reading.borrow_mut() = Some((passages, name));
+        self.track.set(Some(track));
+        self.trail.borrow_mut().clear();
+        self.back.set_visible(false);
+        self.chosen.set(None);
+        self.load(true);
+    }
+
+    /// The reading on the page has been read: tick it, and go on to the
+    /// next of the day's that has not been.
+    fn reading_done(self: &Rc<Self>) {
+        let Some(track) = self.track.take() else { return };
+        let next = {
+            let mut plan = self.plan.borrow_mut();
+            let Some(plan) = plan.as_mut() else { return };
+            match plan.mark(track, &today()) {
+                true => None,
+                false => plan.today().into_iter().find(|(_, _, _, read)| !read).map(|(i, ..)| i),
+            }
+        };
+        self.save_plan();
+        match next {
+            Some(next) => self.open_track(next),
+            None => {
+                self.done.set_visible(false);
+                self.fill_strip();
+            }
+        }
+    }
+
+    /// Start a plan, or change the one that is being read.
+    #[allow(clippy::type_complexity)]
+    fn plan_dialog(self: &Rc<Self>) {
+        let dialog = adw::AlertDialog::new(Some("Reading plan"), None);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.set_width_request(460);
+
+        // ---- the plan there is ---------------------------------------------
+        let existing = self.plan.borrow().clone();
+        if let Some(plan) = &existing {
+            let standing = wrapped(&plan.standing());
+            standing.add_css_class("heading");
+            column.append(&standing);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let back = gtk::Button::with_label("Take back the last day");
+            back.set_sensitive(plan.day > 0);
+            row.append(&back);
+            let length = plan.length().unwrap_or(plan.day + 3650).max(1);
+            let to = gtk::SpinButton::with_range(1.0, length as f64, 1.0);
+            to.set_value((plan.day + 1) as f64);
+            let move_it = gtk::Button::with_label("Move to day");
+            row.append(&move_it);
+            row.append(&to);
+            column.append(&row);
+            let end = gtk::Button::with_label("End this plan");
+            end.add_css_class("destructive-action");
+            end.set_halign(gtk::Align::Start);
+            end.set_tooltip_text(Some("Give the plan up. What has been read of it is forgotten."));
+            column.append(&end);
+            let (me, d) = (self.clone(), dialog.clone());
+            back.connect_clicked(move |_| {
+                if let Some(plan) = me.plan.borrow_mut().as_mut() {
+                    plan.take_back();
+                }
+                me.changed_plan();
+                d.close();
+            });
+            let (me, d) = (self.clone(), dialog.clone());
+            move_it.connect_clicked(move |_| {
+                if let Some(plan) = me.plan.borrow_mut().as_mut() {
+                    plan.move_to(to.value() as usize);
+                }
+                me.changed_plan();
+                d.close();
+            });
+            let (me, d) = (self.clone(), dialog.clone());
+            end.connect_clicked(move |_| {
+                d.close();
+                let sure = adw::AlertDialog::new(
+                    Some("End this plan?"),
+                    Some("The plan and how far you have read in it are forgotten. Notes and colours are kept."),
+                );
+                sure.add_response("keep", "Keep it");
+                sure.add_response("end", "End the plan");
+                sure.set_response_appearance("end", adw::ResponseAppearance::Destructive);
+                sure.set_close_response("keep");
+                let me2 = me.clone();
+                sure.connect_response(None, move |_, response| {
+                    if response == "end" {
+                        *me2.plan.borrow_mut() = None;
+                        me2.changed_plan();
+                    }
+                });
+                sure.present(Some(&me.view));
+            });
+            column.append(&caption("Start another in its place"));
+        }
+
+        // ---- a plan to start -----------------------------------------------
+        let mut kinds: Vec<&str> = Ready::all().iter().map(|r| r.label()).collect();
+        kinds.push("One of my own");
+        let kind = gtk::DropDown::from_strings(&kinds);
+        let years = gtk::DropDown::from_strings(&["Over one year", "Over two years"]);
+        let pick = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        pick.append(&kind);
+        pick.append(&years);
+        column.append(&pick);
+        let about = wrapped("");
+        about.set_max_width_chars(56);
+        about.add_css_class("dim-label");
+        column.append(&about);
+
+        // One of one's own: a name, and a row for each track.
+        let own = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let name = gtk::Entry::builder().placeholder_text("What to call it").text("My plan").build();
+        own.append(&name);
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        own.append(&rows);
+        let add = gtk::Button::with_label("Add a track");
+        add.set_halign(gtk::Align::Start);
+        own.append(&add);
+        let summary = wrapped("");
+        summary.set_max_width_chars(56);
+        own.append(&summary);
+        column.append(&own);
+
+        type Row = (gtk::Box, gtk::Entry, gtk::SpinButton, gtk::CheckButton);
+        let tracks: Rc<RefCell<Vec<Row>>> = Rc::new(RefCell::new(Vec::new()));
+        // What the rows come to, and whether a plan can be made of them.
+        let reckon: Rc<dyn Fn()> = {
+            let (tracks, summary, dialog, kind) = (tracks.clone(), summary.clone(), dialog.clone(), kind.clone());
+            Rc::new(move || {
+                let custom = kind.selected() as usize == Ready::all().len();
+                let mut lines = Vec::new();
+                let mut sound = !tracks.borrow().is_empty();
+                for (_, what, a_day, again) in tracks.borrow().iter() {
+                    match bibleplan::chapters_named(&what.text()) {
+                        Some(chapters) => {
+                            let days = chapters.len().div_ceil(a_day.value() as usize);
+                            lines.push(format!(
+                                "{}: {} chapters, {days} days{}",
+                                what.text().trim(),
+                                chapters.len(),
+                                if again.is_active() { ", then again" } else { "" }
+                            ));
+                            what.remove_css_class("error");
+                        }
+                        None => {
+                            sound = false;
+                            if !what.text().trim().is_empty() {
+                                what.add_css_class("error");
+                            }
+                        }
+                    }
+                }
+                summary.set_text(&lines.join("\n"));
+                dialog.set_response_enabled("start", !custom || sound);
+            })
+        };
+        let add_row: Rc<dyn Fn(&str, f64)> = {
+            let (tracks, rows, reckon) = (tracks.clone(), rows.clone(), reckon.clone());
+            Rc::new(move |what: &str, a_day: f64| {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let entry = gtk::Entry::builder()
+                    .placeholder_text("Psalms · Matthew-John · Isaiah 40-66 · NT")
+                    .text(what)
+                    .hexpand(true)
+                    .build();
+                entry.set_tooltip_text(Some(
+                    "Books, runs of books or chapters, set apart by commas. OT, NT and Bible stand for those.",
+                ));
+                let spin = gtk::SpinButton::with_range(1.0, 30.0, 1.0);
+                spin.set_value(a_day);
+                spin.set_tooltip_text(Some("Chapters a day"));
+                let again = gtk::CheckButton::with_label("again");
+                again.set_tooltip_text(Some("Begin it again when it has been read through, while the plan lasts"));
+                let remove = gtk::Button::from_icon_name("list-remove-symbolic");
+                remove.add_css_class("flat");
+                row.append(&entry);
+                row.append(&spin);
+                row.append(&gtk::Label::new(Some("a day")));
+                row.append(&again);
+                row.append(&remove);
+                rows.append(&row);
+                let r = reckon.clone();
+                entry.connect_changed(move |_| r());
+                let r = reckon.clone();
+                spin.connect_value_changed(move |_| r());
+                let r = reckon.clone();
+                again.connect_toggled(move |_| r());
+                let (tracks2, rows2, row2, r) = (tracks.clone(), rows.clone(), row.clone(), reckon.clone());
+                remove.connect_clicked(move |_| {
+                    tracks2.borrow_mut().retain(|(b, ..)| *b != row2);
+                    rows2.remove(&row2);
+                    r();
+                });
+                tracks.borrow_mut().push((row, entry, spin, again));
+            })
+        };
+        add_row("Psalms", 1.0);
+        add_row("Matthew-John", 2.0);
+        {
+            let add_row = add_row.clone();
+            let reckon = reckon.clone();
+            add.connect_clicked(move |_| {
+                add_row("", 1.0);
+                reckon();
+            });
+        }
+        let show: Rc<dyn Fn()> = {
+            let (kind, years, about, own, reckon) =
+                (kind.clone(), years.clone(), about.clone(), own.clone(), reckon.clone());
+            Rc::new(move || {
+                let at = kind.selected() as usize;
+                let ready = Ready::all().get(at).copied();
+                years.set_visible(ready.is_some());
+                own.set_visible(ready.is_none());
+                about.set_text(match ready {
+                    Some(ready) => ready.about(),
+                    None => {
+                        "One track or several, read side by side: each is what to read and how many chapters \
+                         of it a day. The plan lasts as long as its longest track that is read once."
+                    }
+                });
+                reckon();
+            })
+        };
+        {
+            let show = show.clone();
+            kind.connect_selected_notify(move |_| show());
+        }
+
+        dialog.set_extra_child(Some(&column));
+        dialog.add_response("close", "Close");
+        dialog.add_response("start", if existing.is_some() { "Start this one instead" } else { "Start this plan" });
+        dialog.set_response_appearance("start", adw::ResponseAppearance::Suggested);
+        dialog.set_close_response("close");
+        show();
+        let me = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response != "start" {
+                return;
+            }
+            let plan = match Ready::all().get(kind.selected() as usize) {
+                Some(ready) => ready.make(years.selected() as usize + 1),
+                None => {
+                    let made: Vec<bibleplan::Track> = tracks
+                        .borrow()
+                        .iter()
+                        .filter_map(|(_, what, a_day, again)| {
+                            let chapters = bibleplan::chapters_named(&what.text())?;
+                            Some(bibleplan::track_of(
+                                what.text().trim(),
+                                &chapters,
+                                a_day.value() as usize,
+                                again.is_active(),
+                            ))
+                        })
+                        .collect();
+                    if made.is_empty() {
+                        return;
+                    }
+                    let called = name.text().trim().to_string();
+                    Plan {
+                        name: if called.is_empty() { "My plan".to_string() } else { called },
+                        tracks: made,
+                        ..Plan::default()
+                    }
+                }
+            };
+            *me.plan.borrow_mut() = Some(plan);
+            me.changed_plan();
+        });
+        dialog.present(Some(&self.view));
+    }
+
+    /// The plan is another plan, or at another day: save it, and let go of
+    /// whatever reading of the old one was on the page.
+    fn changed_plan(self: &Rc<Self>) {
+        self.save_plan();
+        self.track.set(None);
+        self.done.set_visible(false);
+        self.fill_strip();
+    }
+}
+
+/// The page as it is being set.
+struct Page<'a> {
+    buffer: &'a gtk::TextBuffer,
+    words: &'a mut Vec<Word>,
+    marks: &'a Marks,
+    numbers: bool,
+    by_line: bool,
+}
+
+impl Page<'_> {
+    fn put(&self, text: &str, tags: &[&str]) {
+        let mut end = self.buffer.end_iter();
+        self.buffer.insert_with_tags_by_name(&mut end, text, tags);
+    }
+
+    fn at(&self) -> i32 {
+        self.buffer.end_iter().offset()
+    }
+
+    /// Whether the last thing on the page ends a line.
+    fn at_line_start(&self) -> bool {
+        let mut end = self.buffer.end_iter();
+        !end.backward_char() || end.char() == '\n'
+    }
+
+    /// Set the part of a chapter that a passage takes in.
+    fn chapter(&mut self, blocks: &[Block], passage: &Passage, chapter: u16) {
+        let book = passage.book;
+        let name = match book == bible::PSALMS {
+            true => format!("Psalm {chapter}"),
+            false => format!("{} {chapter}", BOOKS[book].2),
+        };
+        self.put(&format!("{name}\n"), &["chapter"]);
+        // Headings wait for the words they stand over: where a passage
+        // leaves those out, their heading goes with them.
+        let mut waiting: Vec<&Block> = Vec::new();
+        let mut verse: u16 = 0;
+        let mut word: u16 = 0;
+        let mut last_was_gap = true;
+        for block in blocks {
+            if !block.kind.is_text() {
+                waiting.push(block);
+                continue;
+            }
+            let para = match block.kind {
+                Kind::Title => "title",
+                Kind::Para => "para",
+                Kind::Poetry(1) => "q1",
+                Kind::Poetry(2) => "q2",
+                Kind::Poetry(_) => "q3",
+                Kind::List(1) => "l1",
+                Kind::List(_) => "l2",
+                Kind::Right => "right",
+                Kind::Centre => "centre",
+                _ => "flush",
+            };
+            let mut start = self.at();
+            let mut begun = false;
+            // A space is not wanted at the head of a line or after a number.
+            let mut trim = true;
+            for (n, span) in block.spans.iter().enumerate() {
+                let inside = |v: u16| passage.holds(chapter, v.max(1));
+                // A note's mark stands against the word before it.
+                let noted = self.numbers && matches!(block.spans.get(n + 1), Some(Span::Note(_)));
+                match span {
+                    Span::Verse(n) => {
+                        verse = *n;
+                        word = 0;
+                        if !inside(verse) {
+                            continue;
+                        }
+                        if !begun {
+                            self.headings(&mut waiting, &mut last_was_gap);
+                            start = self.at();
+                            begun = true;
+                        }
+                        if self.by_line && !self.at_line_start() {
+                            self.put("\n", &[]);
+                        }
+                        if self.numbers {
+                            self.put(&format!("{verse}\u{a0}"), &["number"]);
+                        }
+                        if !self.marks.notes_on(book, chapter, verse).is_empty() {
+                            self.put("✎\u{a0}", &["mine"]);
+                        }
+                        trim = true;
+                    }
+                    Span::Text(text, style) => {
+                        if !inside(verse) {
+                            continue;
+                        }
+                        // Two runs that meet at a space have one between them.
+                        let spaced_already = {
+                            let mut end = self.buffer.end_iter();
+                            end.backward_char() && end.char() == ' '
+                        };
+                        let text = if trim || spaced_already { text.trim_start() } else { text.as_str() };
+                        let spaced = noted && text.ends_with(' ');
+                        let text = if noted { text.trim_end() } else { text };
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if !begun {
+                            self.headings(&mut waiting, &mut last_was_gap);
+                            start = self.at();
+                            begun = true;
+                        }
+                        // A verse to a line runs its lines of poetry together.
+                        if self.by_line && trim && !self.at_line_start() {
+                            let mut end = self.buffer.end_iter();
+                            if end.backward_char() && !end.char().is_whitespace() {
+                                self.put(" ", &[]);
+                            }
+                        }
+                        trim = false;
+                        let from = self.at();
+                        let mut tags: Vec<&str> = Vec::new();
+                        if style.italic || (self.by_line && block.kind == Kind::Title) {
+                            tags.push("italic");
+                        }
+                        if style.jesus {
+                            tags.push("jesus");
+                        }
+                        if style.lord {
+                            tags.push("lord");
+                        }
+                        self.put(text, &tags);
+                        if noted {
+                            self.put("*", &["mark"]);
+                            if spaced {
+                                self.put(" ", &[]);
+                                trim = true;
+                            }
+                        }
+                        let mut begins: Option<i32> = None;
+                        for (i, c) in text.chars().chain(std::iter::once(' ')).enumerate() {
+                            match (c.is_whitespace(), begins) {
+                                (false, None) => begins = Some(from + i as i32),
+                                (true, Some(b)) => {
+                                    self.words.push(Word { from: b, to: from + i as i32, book, chapter, verse, word });
+                                    word += 1;
+                                    begins = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    // Its mark went in with the words before it.
+                    Span::Note(_) => {}
+                }
+            }
+            if !begun {
+                // Nothing of this block is in the passage; what waited for
+                // it waits no longer.
+                if !passage.holds(chapter, verse.max(1)) {
+                    waiting.clear();
+                }
+                continue;
+            }
+            last_was_gap = false;
+            if !self.by_line {
+                self.put("\n", &[]);
+                self.buffer.apply_tag_by_name(para, &self.buffer.iter_at_offset(start), &self.buffer.end_iter());
+            }
+        }
+        if self.by_line {
+            if !self.at_line_start() {
+                self.put("\n", &[]);
+            }
+            // Every line of the chapter hangs from its number.
+            let mut from = self.buffer.start_iter();
+            if let Some((found, _)) = from.forward_search(&format!("{name}\n"), gtk::TextSearchFlags::TEXT_ONLY, None) {
+                from = found;
+            }
+            self.buffer.apply_tag_by_name("line", &from, &self.buffer.end_iter());
+        }
+    }
+
+    /// Set the headings that were waiting for words.
+    fn headings(&self, waiting: &mut Vec<&Block>, last_was_gap: &mut bool) {
+        for block in waiting.drain(..) {
+            let tag = match block.kind {
+                Kind::Blank => {
+                    // One gap at most, and none under a heading.
+                    if !*last_was_gap && !self.by_line {
+                        self.put("\n", &["gap"]);
+                        *last_was_gap = true;
+                    }
+                    continue;
+                }
+                Kind::Heading(0) => "division",
+                Kind::Heading(1) => "heading",
+                Kind::Heading(_) => "subheading",
+                _ => "parallel",
+            };
+            if self.by_line && !self.at_line_start() {
+                self.put("\n", &[]);
+            }
+            let text: String = block
+                .spans
+                .iter()
+                .filter_map(|s| match s {
+                    Span::Text(t, _) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            self.put(&format!("{}\n", text.trim()), &[tag]);
+            *last_was_gap = true;
+        }
+    }
+}

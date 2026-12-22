@@ -1,5 +1,8 @@
 mod analysis;
 mod app;
+mod bible;
+mod bibleplan;
+mod bibleview;
 mod canvas;
 mod config;
 mod diagram;
@@ -9,6 +12,8 @@ mod history;
 mod home;
 mod interlinear;
 mod library;
+#[cfg(target_os = "macos")]
+mod macprint;
 mod model;
 mod nodeobj;
 mod parse;

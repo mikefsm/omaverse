@@ -475,6 +475,66 @@ your documents: `plan.toml`, `known.tsv` (a grade for each form), and
 `events.tsv`, a line for every lookup and grade, kept for the statistics
 that are to come.
 
+### The Bible in English
+
+**Bible**, beside *Sermons* above the Library, is for reading the Bible in
+English: not working a passage, and not the Greek and Hebrew reading page,
+which is its own thing.
+
+Three translations are offered, all in the public domain: the Berean Standard
+Bible, the King James Version and the American Standard Version. Each is
+fetched once from eBible.org, about 3 MB, and read from this machine after
+that. The page opens where you left it. Choose a book and chapter, step with
+the arrows (`Alt+←`, `Alt+→`), or type a reference in *Go to* (`Ctrl+L`):
+`jn 3:16`, `ps 23`, `1 cor 13`.
+
+The text is set in paragraphs, with its headings and its poetry in lines.
+*Verse a line* begins each verse on a line of its own instead, and *Numbers*
+shows or hides verse numbers and the marks of the translators' notes.
+
+Click a verse and the pane beside the text (*Study*) shows what there is on
+it:
+
+- **Notes** you have written on it. *Write a note…* is on that verse, or on
+  the verses selected if you have dragged over several. A verse with a note
+  carries a small pencil.
+- **Translators' notes**, where the translation has them.
+- **Cross references**, the most agreed on first, each with its first verse;
+  click one to go there and *‹ Back* to return. *References* shows or hides
+  them. They are those gathered at OpenBible.info (CC BY), which draw on the
+  Treasury of Scripture Knowledge. Nearly every verse has some, so the text
+  itself is not marked.
+- **The Hebrew or Greek** of the verse, a word to a line with its gloss and
+  parsing, from the same texts interlinears are filled from.
+
+To colour words, drag over them and click one of the five colours; the eraser
+takes colour off. With nothing selected the colour goes on the verse in hand.
+A colour belongs to the words of the translation it was made on; in another
+translation the verses it touched are coloured whole.
+
+**Plan…** starts a reading plan. Four are ready-made, each over one year or
+two: M'Cheyne's calendar; straight through from Genesis to Revelation; in
+about the order of events; and the Old Testament, the Psalms and Proverbs, and
+the New Testament each day, finishing together. *One of my own* is one track
+or several read side by side, each a list of books (`Psalms`, `Matthew-John`,
+`Isaiah 40-66`, `NT`) and how many chapters of it a day; a track marked
+*again* begins again when it is read through, while the plan lasts.
+
+The day's readings sit above the page. Click one to read it and *Reading
+done* to tick it and go on to the next; when all are ticked the plan moves to
+the next day. It follows your reading and not the calendar: nothing is ever
+overdue, and a plan left for a week is picked up where it was. *Take back the
+last day* and *Move to day* are in the same dialog.
+
+All of it is kept in `.omaverse` in your Library folder, so it travels with
+your documents: `bible.toml` (your place and how the page is set),
+`bible-marks.toml` (notes and colours) and `bible-plan.toml`, whose list of
+readings can be edited by hand.
+
+The ESV and NASB are not offered. Their publishers' terms do not allow a
+copy to be kept for reading offline, and the ESV's forbid the text passing
+through an AI system, which Omaverse's analysis does.
+
 ### Theming
 
 omaverse follows the current omarchy theme. Themes publish a palette at
