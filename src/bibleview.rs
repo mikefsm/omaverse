@@ -578,13 +578,34 @@ impl BibleView {
                 if keyboard {
                     return false;
                 }
-                let Some(word) = me.word_at(x, y) else { return false };
                 let marks = me.marks.borrow();
-                let notes = marks.notes_at(word.book, word.at(), me.version().key());
+                let version = me.version().key();
+                // On words that have a note; or on the number of a verse
+                // that has one, where its pencil is.
+                let notes: Vec<usize> = match me.word_at(x, y) {
+                    Some(word) => marks.notes_at(word.book, word.at(), version),
+                    None => match me.number_at(x, y) {
+                        Some((book, chapter, verse)) => marks
+                            .notes_on(book, chapter, verse)
+                            .into_iter()
+                            .filter(|i| marks.note[*i].stretch(version).is_none())
+                            .collect(),
+                        None => Vec::new(),
+                    },
+                };
                 if notes.is_empty() {
                     return false;
                 }
-                let text: Vec<&str> = notes.iter().map(|i| marks.note[*i].text.as_str()).collect();
+                let text: Vec<String> = notes
+                    .iter()
+                    .map(|i| {
+                        let note = &marks.note[*i];
+                        match note.words.is_empty() {
+                            true => format!("{}\n{}", note.at, note.text),
+                            false => format!("{} · “{}”\n{}", note.at, note.words, note.text),
+                        }
+                    })
+                    .collect();
                 tooltip.set_text(Some(&text.join("\n\n")));
                 true
             });
@@ -1060,6 +1081,22 @@ impl Inner {
         let (bx, by) = self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x, y);
         let offset = self.view.iter_at_location(bx, by)?.offset();
         self.words.borrow().iter().find(|w| w.from <= offset && offset < w.to).copied()
+    }
+
+    /// The verse whose number, or the pencil beside it, is under a point of
+    /// the page: what stands just before the verse's first word.
+    fn number_at(&self, x: i32, y: i32) -> Option<(usize, u16, u16)> {
+        let (bx, by) = self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x, y);
+        let offset = self.view.iter_at_location(bx, by)?.offset();
+        let words = self.words.borrow();
+        let next = words.iter().position(|w| w.from > offset)?;
+        let word = words[next];
+        let first = next == 0 || {
+            let before = words[next - 1];
+            (before.book, before.chapter, before.verse) != (word.book, word.chapter, word.verse)
+        };
+        // Close before it, and not a heading some way above.
+        (first && word.from - offset <= 6).then_some((word.book, word.chapter, word.verse.max(1)))
     }
 
     fn paint_chosen(&self) {
@@ -1635,6 +1672,9 @@ impl Inner {
         };
         self.strip.set_visible(true);
         let mut standing = plan.standing();
+        if let Some(pace) = plan.pace(&today()) {
+            standing.push_str(&format!(" · {pace}"));
+        }
         if !plan.done() && plan.finished.last().is_some_and(|d| *d == today()) && plan.read.is_empty() {
             standing.push_str(" · today's is read, and next is");
         }
@@ -1713,7 +1753,10 @@ impl Inner {
         // ---- the plan there is ---------------------------------------------
         let existing = self.plan.borrow().clone();
         if let Some(plan) = &existing {
-            let standing = wrapped(&plan.standing());
+            let standing = wrapped(&match plan.pace(&today()) {
+                Some(pace) => format!("{} · {pace}", plan.standing()),
+                None => plan.standing(),
+            });
             standing.add_css_class("heading");
             column.append(&standing);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1775,11 +1818,50 @@ impl Inner {
         let mut kinds: Vec<&str> = Ready::all().iter().map(|r| r.label()).collect();
         kinds.push("One of my own");
         let kind = gtk::DropDown::from_strings(&kinds);
-        let years = gtk::DropDown::from_strings(&["Over one year", "Over two years"]);
+        let years = gtk::DropDown::from_strings(&["Over one year", "Over two years", "Between two dates"]);
         let pick = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         pick.append(&kind);
         pick.append(&years);
         column.append(&pick);
+
+        // Between two dates: each a button that opens a calendar.
+        let dates = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let dates_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let span = wrapped("");
+        span.set_max_width_chars(56);
+        span.add_css_class("dim-label");
+        let changed_dates: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let date_button = |days_on: i32| -> (gtk::MenuButton, Rc<RefCell<String>>) {
+            let start = glib::DateTime::now_local().ok().and_then(|now| now.add_days(days_on).ok());
+            let written = |d: &glib::DateTime| d.format("%Y-%m-%d").map(|s| s.to_string()).unwrap_or_default();
+            let date = Rc::new(RefCell::new(start.as_ref().map(written).unwrap_or_default()));
+            let button = gtk::MenuButton::builder().label(bibleplan::date_read(&date.borrow())).build();
+            let calendar = gtk::Calendar::new();
+            if let Some(start) = &start {
+                calendar.select_day(start);
+            }
+            let popover = gtk::Popover::builder().child(&calendar).build();
+            button.set_popover(Some(&popover));
+            let (date2, button2, changed) = (date.clone(), button.clone(), changed_dates.clone());
+            calendar.connect_day_selected(move |calendar| {
+                *date2.borrow_mut() = written(&calendar.date());
+                button2.set_label(&bibleplan::date_read(&date2.borrow()));
+                let changed = changed.borrow().clone();
+                if let Some(changed) = changed {
+                    changed();
+                }
+            });
+            (button, date)
+        };
+        let (from_btn, from) = date_button(0);
+        let (to_btn, to) = date_button(364);
+        dates_row.append(&gtk::Label::new(Some("From")));
+        dates_row.append(&from_btn);
+        dates_row.append(&gtk::Label::new(Some("to")));
+        dates_row.append(&to_btn);
+        dates.append(&dates_row);
+        dates.append(&span);
+        column.append(&dates);
         let about = wrapped("");
         about.set_max_width_chars(56);
         about.add_css_class("dim-label");
@@ -1804,8 +1886,31 @@ impl Inner {
         // What the rows come to, and whether a plan can be made of them.
         let reckon: Rc<dyn Fn()> = {
             let (tracks, summary, dialog, kind) = (tracks.clone(), summary.clone(), dialog.clone(), kind.clone());
+            let (years, from, to, span) = (years.clone(), from.clone(), to.clone(), span.clone());
             Rc::new(move || {
                 let custom = kind.selected() as usize == Ready::all().len();
+                // Between dates: how long that is, and whether it can be.
+                let mut dated = true;
+                if !custom && years.selected() == 2 {
+                    let ready = Ready::all()[kind.selected() as usize];
+                    let days = bibleplan::days_between(&from.borrow(), &to.borrow());
+                    let (text, good) = match days {
+                        None => ("The last day is before the first".to_string(), false),
+                        Some(n) if n > bibleplan::MOST_DAYS => ("Ten years at the most".to_string(), false),
+                        Some(n) if ready == Ready::MCheyne && n != 365 && n != 730 => {
+                            (format!("{n} days: M'Cheyne's calendar is 365 days, or 730"), false)
+                        }
+                        Some(1) => ("1 day".to_string(), true),
+                        Some(n) => (format!("{n} days"), true),
+                    };
+                    span.set_text(&text);
+                    if good {
+                        span.remove_css_class("error");
+                    } else {
+                        span.add_css_class("error");
+                    }
+                    dated = good;
+                }
                 let mut lines = Vec::new();
                 let mut sound = !tracks.borrow().is_empty();
                 for (_, what, a_day, again) in tracks.borrow().iter() {
@@ -1829,7 +1934,7 @@ impl Inner {
                     }
                 }
                 summary.set_text(&lines.join("\n"));
-                dialog.set_response_enabled("start", !custom || sound);
+                dialog.set_response_enabled("start", if custom { sound } else { dated });
             })
         };
         let add_row: Rc<dyn Fn(&str, f64)> = {
@@ -1883,12 +1988,13 @@ impl Inner {
             });
         }
         let show: Rc<dyn Fn()> = {
-            let (kind, years, about, own, reckon) =
-                (kind.clone(), years.clone(), about.clone(), own.clone(), reckon.clone());
+            let (kind, years, about, own, reckon, dates) =
+                (kind.clone(), years.clone(), about.clone(), own.clone(), reckon.clone(), dates.clone());
             Rc::new(move || {
                 let at = kind.selected() as usize;
                 let ready = Ready::all().get(at).copied();
                 years.set_visible(ready.is_some());
+                dates.set_visible(ready.is_some() && years.selected() == 2);
                 own.set_visible(ready.is_none());
                 about.set_text(match ready {
                     Some(ready) => ready.about(),
@@ -1904,6 +2010,11 @@ impl Inner {
             let show = show.clone();
             kind.connect_selected_notify(move |_| show());
         }
+        {
+            let show = show.clone();
+            years.connect_selected_notify(move |_| show());
+        }
+        *changed_dates.borrow_mut() = Some(reckon.clone());
 
         dialog.set_extra_child(Some(&column));
         dialog.add_response("close", "Close");
@@ -1917,6 +2028,10 @@ impl Inner {
                 return;
             }
             let plan = match Ready::all().get(kind.selected() as usize) {
+                Some(ready) if years.selected() == 2 => match ready.make_between(&from.borrow(), &to.borrow()) {
+                    Some(plan) => plan,
+                    None => return,
+                },
                 Some(ready) => ready.make(years.selected() as usize + 1),
                 None => {
                     let made: Vec<bibleplan::Track> = tracks

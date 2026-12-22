@@ -498,10 +498,11 @@ it:
 - **Notes** you have written on it. A note is on a verse, or on words: drag
   over a word or a phrase and click the pencil beside the colours (or *Write
   a note…* in the pane), and the note is on those words, which are underlined
-  twice from then on. Rest the pointer on them to read the note, or click
-  them to have it in the pane, where it can be changed or deleted. With
-  nothing selected the note is on the verse in hand, which then carries a
-  small pencil at its number. A note on words belongs to the translation it
+  twice from then on. Rest the pointer on them and the note comes up beside
+  them, or click them to have it in the pane, where it can be changed or
+  deleted. With nothing selected the note is on the verse in hand, which then
+  carries a small pencil at its number; rest the pointer on the pencil to
+  read it. A note on words belongs to the translation it
   was written in; in another it is shown as a note on the verse, with the
   words it was about.
 - **Translators' notes**, where the translation has them.
@@ -539,6 +540,13 @@ or several read side by side, each a list of books (`Psalms`, `Matthew-John`,
 `Isaiah 40-66`, `NT`; `Tanakh`, `Torah`, `Prophets` and `Writings` are the
 Hebrew Bible and its parts in its own order) and how many chapters of it a day; a track marked
 *again* begins again when it is read through, while the plan lasts.
+
+A ready-made plan can also be set *Between two dates*, each chosen from a
+calendar: it is then as long as the dates are apart, both days counted, from a
+week to ten years, with the text divided evenly over them. M'Cheyne's calendar
+is the exception, being a year's readings or two years'. Such a plan still
+moves on only as you read, but the line above the page says how many days you
+are ahead of its dates or behind them.
 
 The day's readings sit above the page. Click one to read it and *Reading
 done* to tick it and go on to the next; when all are ticked the plan moves to

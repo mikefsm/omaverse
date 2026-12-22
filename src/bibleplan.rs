@@ -51,7 +51,46 @@ pub struct Plan {
     /// The date each day was finished on, in order.
     #[serde(default)]
     pub finished: Vec<String>,
+    /// For a plan set between two dates: its first day and its last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     pub tracks: Vec<Track>,
+}
+
+/// A date written `2027-03-31` as a count of days, so that dates can be taken
+/// from one another.
+pub fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.trim().splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let in_month = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&m) || d < 1 || d > in_month[m as usize - 1] {
+        return None;
+    }
+    // Days from the civil calendar, the year counted from March.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let of_era = y.rem_euclid(400);
+    let of_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    Some(era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year)
+}
+
+/// How many days there are from one date to another, both counted.
+pub fn days_between(from: &str, to: &str) -> Option<usize> {
+    let days = day_number(to)? - day_number(from)? + 1;
+    (days >= 1).then_some(days as usize)
+}
+
+/// A date as it is read: `31 Mar 2027`.
+pub fn date_read(date: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let parts: Vec<usize> = date.split('-').filter_map(|p| p.parse().ok()).collect();
+    match parts[..] {
+        [y, m @ 1..=12, d] => format!("{d} {} {y}", MONTHS[m - 1]),
+        _ => date.to_string(),
+    }
 }
 
 impl Plan {
@@ -129,6 +168,33 @@ impl Plan {
     }
 
     /// Where the plan stands, in a line.
+    /// For a plan set between dates, how the reading stands beside them on
+    /// a day: nothing when it is where the dates would have it, which the
+    /// plan's name already tells.
+    pub fn pace(&self, today: &str) -> Option<String> {
+        let from = self.from.as_deref()?;
+        if self.done() {
+            return None;
+        }
+        let length = self.length()? as i64;
+        let now = day_number(today)?;
+        let start = day_number(from)?;
+        if now < start {
+            return Some(format!("begins {}", date_read(from)));
+        }
+        // The day the dates would have in hand, counted from none.
+        let due = (now - start).min(length - 1);
+        let days = |n: i64| if n == 1 { "1 day".to_string() } else { format!("{n} days") };
+        // A day read today is today's, and not one read ahead.
+        let read_today = self.read.is_empty() && self.finished.last().is_some_and(|d| d == today);
+        let day = self.day as i64 - i64::from(read_today && self.day as i64 == due + 1);
+        match day - due {
+            0 => None,
+            n if n > 0 => Some(format!("{} ahead", days(n))),
+            n => Some(format!("{} behind", days(-n))),
+        }
+    }
+
     pub fn standing(&self) -> String {
         match (self.length(), self.done()) {
             (Some(days), true) => format!("{} · read through, {days} days", self.name),
@@ -242,6 +308,9 @@ pub fn spread(chapters: &[(usize, u16)], days: usize) -> Vec<String> {
 
 // ---- the plans that are ready-made -----------------------------------------
 
+/// The longest a plan set between dates may be: ten years.
+pub const MOST_DAYS: usize = 3653;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ready {
     MCheyne,
@@ -292,11 +361,28 @@ impl Ready {
 
     pub fn make(self, years: usize) -> Plan {
         let years = years.clamp(1, 2);
-        let days = 365 * years;
         let over = if years == 1 { "one year" } else { "two years" };
+        self.make_over(365 * years, over).expect("a year or two")
+    }
+
+    /// The plan set between two dates, both read on. M'Cheyne's calendar is
+    /// a year's or two years' and cannot be made any other length.
+    pub fn make_between(self, from: &str, to: &str) -> Option<Plan> {
+        let days = days_between(from, to)?;
+        if days > MOST_DAYS {
+            return None;
+        }
+        let mut plan = self.make_over(days, &format!("{} to {}", date_read(from), date_read(to)))?;
+        plan.from = Some(from.trim().to_string());
+        plan.to = Some(to.trim().to_string());
+        Some(plan)
+    }
+
+    fn make_over(self, days: usize, over: &str) -> Option<Plan> {
         let name = format!("{}, {over}", self.label());
         let tracks = match self {
-            Ready::MCheyne => mcheyne(years),
+            Ready::MCheyne if days != 365 && days != 730 => return None,
+            Ready::MCheyne => mcheyne(days / 365),
             Ready::Straight => vec![Track {
                 name: "Reading".into(),
                 readings: spread(&chapters_of(0..BOOKS.len()), days),
@@ -328,7 +414,7 @@ impl Ready {
                 vec![Track { name: "Reading".into(), readings: spread(&in_order(TANAKH), days), again: false }]
             }
         };
-        Plan { name, tracks, ..Plan::default() }
+        Some(Plan { name, tracks, ..Plan::default() })
     }
 }
 
@@ -544,6 +630,56 @@ mod tests {
         assert_eq!(books("Writings"), [18, 19, 17, 21, 7, 24, 20, 16, 26, 14, 15, 12, 13]);
         assert_eq!(chapters_named("Tanakh, NT").expect("named").len(), 1189);
         assert!(straight.tracks[0].readings[364].ends_with("-22"));
+    }
+
+    #[test]
+    fn a_plan_between_two_dates_is_as_long_as_they_are_apart() {
+        assert_eq!(days_between("2027-01-01", "2027-01-01"), Some(1));
+        assert_eq!(days_between("2027-01-01", "2027-12-31"), Some(365));
+        assert_eq!(days_between("2028-01-01", "2028-12-31"), Some(366));
+        assert_eq!(days_between("2026-12-22", "2027-03-31"), Some(100));
+        assert_eq!(days_between("2027-03-31", "2027-03-30"), None);
+        assert_eq!(day_number("2027-02-29"), None);
+        assert_eq!(date_read("2027-03-31"), "31 Mar 2027");
+
+        for ready in [Ready::Straight, Ready::Chronological, Ready::OldAndNew, Ready::Tanakh] {
+            for (from, to, days) in [
+                ("2027-01-01", "2027-01-07", 7),
+                ("2027-01-01", "2027-03-31", 90),
+                ("2027-01-01", "2028-06-30", 547),
+                ("2027-01-01", "2032-12-31", 2192),
+            ] {
+                let plan = ready.make_between(from, to).expect("a plan");
+                assert_eq!(plan.length(), Some(days), "{}", plan.name);
+                let mut counted = HashMap::new();
+                for track in &plan.tracks {
+                    assert_eq!(track.readings.len(), days, "{}", plan.name);
+                    assert!(track.readings.iter().all(|r| !r.is_empty()), "{} has a day with nothing", plan.name);
+                    count(&track.readings, &mut counted);
+                }
+                let old_only = ready == Ready::Tanakh;
+                each_verse(|book| u32::from(!old_only || book < MATTHEW), &counted, &plan.name);
+            }
+        }
+        assert!(Ready::MCheyne.make_between("2027-01-01", "2027-03-31").is_none());
+        assert!(Ready::MCheyne.make_between("2027-01-01", "2027-12-31").is_some());
+        assert!(Ready::Straight.make_between("2027-01-01", "2047-01-01").is_none());
+
+        let mut plan = Ready::Straight.make_between("2027-01-01", "2027-03-31").expect("a plan");
+        assert_eq!(plan.name, "Straight through, 1 Jan 2027 to 31 Mar 2027");
+        assert_eq!(plan.pace("2026-12-25").as_deref(), Some("begins 1 Jan 2027"));
+        assert_eq!(plan.pace("2027-01-01").as_deref(), None::<&str>);
+        assert_eq!(plan.pace("2027-01-04").as_deref(), Some("3 days behind"));
+        plan.day = 4;
+        assert_eq!(plan.pace("2027-01-04").as_deref(), Some("1 day ahead"));
+        plan.finished = vec!["2027-01-04".into()];
+        assert_eq!(plan.pace("2027-01-04").as_deref(), None::<&str>);
+        plan.finished.clear();
+        // After the last date it is behind by what is left and no more.
+        assert_eq!(plan.pace("2028-01-01").as_deref(), Some("85 days behind"));
+        assert_eq!(Ready::Straight.make(1).pace("2027-01-04"), None);
+        let text = toml::to_string(&plan).expect("written");
+        assert_eq!(toml::from_str::<Plan>(&text).expect("read"), plan);
     }
 
     #[test]
